@@ -1,16 +1,24 @@
 // Shared deployment candidate: operator-owned, secret-free configuration.
 // No authentication fallback, product endpoint, public bind or dynamic code.
 import {createServer} from "node:net";
-import {open,constants} from "node:fs/promises";
+import {access,open,statfs,constants} from "node:fs/promises";
+import {createRequire} from "node:module";
+import {execFile} from "node:child_process";
+import {promisify} from "node:util";
 import {createRedirectPolicy} from "../mcp/redirect_policy.mjs";
 import {checkRustExecution} from "./native_execution.mjs";
 import {openNativeRuntime} from "./runtime_service.mjs";
+import {openPlaywrightRuntime} from "./playwright_controller.mjs";
+const run=promisify(execFile);
+const browserRequire=createRequire(new URL("../browser/package.json",import.meta.url));
 const fields=["version","mode","resource","redirects","port","maxSessions"];
 const MAX_BYTES=8192;
 function invalid(){const e=Error("Invalid deployment configuration");e.code="INVALID_DEPLOYMENT_CONFIG";return e;}
 export function validateDeploymentConfig(raw){
- if(!raw||Object.getPrototypeOf(raw)!==Object.prototype||Object.keys(raw).some(k=>k!=="rustProfile"&&!fields.includes(k))||fields.some(k=>!Object.hasOwn(raw,k)))throw invalid();
- if((Object.hasOwn(raw,"rustProfile")&&!["debug","release"].includes(raw.rustProfile))||raw.version!==1||!["personal","central"].includes(raw.mode)||typeof raw.resource!=="string"||raw.resource.length>2048||
+ if(!raw||Object.getPrototypeOf(raw)!==Object.prototype||Object.keys(raw).some(k=>!["rustProfile","idleTtlMs","maxSitesPerConnection"].includes(k)&&!fields.includes(k))||fields.some(k=>!Object.hasOwn(raw,k)))throw invalid();
+ if((Object.hasOwn(raw,"idleTtlMs")&&(!Number.isSafeInteger(raw.idleTtlMs)||raw.idleTtlMs<1||raw.idleTtlMs>2147483647))||
+    (Object.hasOwn(raw,"maxSitesPerConnection")&&(!Number.isSafeInteger(raw.maxSitesPerConnection)||raw.maxSitesPerConnection<1||raw.maxSitesPerConnection>20))||
+    (Object.hasOwn(raw,"rustProfile")&&!["debug","release"].includes(raw.rustProfile))||raw.version!==1||!["personal","central"].includes(raw.mode)||typeof raw.resource!=="string"||raw.resource.length>2048||
     !Number.isSafeInteger(raw.port)||raw.port<1024||raw.port>65535||
     !Number.isSafeInteger(raw.maxSessions)||raw.maxSessions<1||raw.maxSessions>20||
     (raw.mode==="personal"&&raw.maxSessions!==1))throw invalid();
@@ -19,7 +27,9 @@ export function validateDeploymentConfig(raw){
    if(u.href!==raw.resource||u.protocol!=="https:"||u.username||u.password||u.search||u.hash||/[?#]/u.test(raw.resource)||u.pathname!=="/mcp")throw invalid();
    createRedirectPolicy(raw.redirects);
  }catch{throw invalid();}
- return Object.freeze({version:1,mode:raw.mode,resource:raw.resource,redirects:Object.freeze([...raw.redirects]),port:raw.port,maxSessions:raw.maxSessions,...(Object.hasOwn(raw,"rustProfile")?{rustProfile:raw.rustProfile}:{})});
+ return Object.freeze({version:1,mode:raw.mode,resource:raw.resource,redirects:Object.freeze([...raw.redirects]),port:raw.port,maxSessions:raw.maxSessions,...(Object.hasOwn(raw,"rustProfile")?{rustProfile:raw.rustProfile}:{}),
+   ...(Object.hasOwn(raw,"idleTtlMs")?{idleTtlMs:raw.idleTtlMs}:{}),
+   ...(Object.hasOwn(raw,"maxSitesPerConnection")?{maxSitesPerConnection:raw.maxSitesPerConnection}:{})});
 }
 export async function readDeploymentConfig(path){
  let file;
@@ -54,4 +64,35 @@ export async function openConfiguredNativeRuntime(raw,{controller,onDiagnostic}=
  // The configured user-facing deployment uses the existing browser-only
  // connection consent. It never substitutes for the trusted native controller.
  return openNativeRuntime({resource:c.resource,redirects:c.redirects,port:c.port,maxSessions:c.maxSessions,controller,onDiagnostic,rustProfile:c.rustProfile,browserConsent:true});
+}
+
+
+export async function playwrightDeploymentPreflight(raw){
+ const base=await deploymentPreflight(raw);
+ const [browser,tmpfs,openssl]=await Promise.all([
+   Promise.resolve().then(async()=>{
+     if(browserRequire("playwright/package.json").version!=="1.63.0")return false;
+     const browser=browserRequire("playwright").chromium;
+     await access(browser.executablePath(),constants.X_OK);
+     return true;
+   }).catch(()=>false),
+   statfs("/dev/shm").then(stat=>stat.type===0x01021994,()=>false),
+   run("openssl",["version"],{timeout:5000,maxBuffer:4096}).then(()=>true,()=>false)
+ ]);
+ return Object.freeze({...base,playwright_ready:browser,memory_profile_available:tmpfs,openssl_available:openssl,
+   prerequisites_ready:base.prerequisites_ready&&browser&&tmpfs&&openssl});
+}
+
+export async function openConfiguredPlaywrightRuntime(raw,{ownerChannel,onDiagnostic,browserOperationTimeoutMs}={}){
+ const c=validateDeploymentConfig(raw);
+ return openPlaywrightRuntime({resource:c.resource,redirects:c.redirects,port:c.port,maxSessions:c.maxSessions,
+   // Site consent is exposed only by the central member channel.
+   ownerChannel:{...ownerChannel,...(c.mode==="central"?{}:{siteConsent:undefined}),
+     ...(c.idleTtlMs===undefined?{}:{idleTtlMs:c.idleTtlMs})},
+   maxSitesPerConnection:c.maxSitesPerConnection,
+   onDiagnostic,browserOperationTimeoutMs,rustProfile:c.rustProfile,browserConsent:true,
+   // Human login plus MFA needs minutes; leave 30 s of the 5-minute approval for post-login verification.
+   approvalTimeoutMs:300000,nativeLoginWaitMs:Math.min(ownerChannel?.loginTtlMs??30000,270000),
+   // The pre-approval member sign-in window follows the human login window, never the 120 s approval click.
+   consentResumeTtlMs:Math.min(Math.max(ownerChannel?.loginTtlMs??600000,120000),900000)});
 }

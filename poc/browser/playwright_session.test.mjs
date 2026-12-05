@@ -1,0 +1,401 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {EventEmitter,once} from "node:events";
+import {bindPlaywrightSession} from "./playwright_session.mjs";
+import {createNativePageRegistry} from "./native_page_registry.mjs";
+import {createDpSessionAuth} from "./dp_session_auth.mjs";
+import {createDpAdapter} from "./dp_adapter.mjs";
+import {browserRead,buildDigest} from "./read_catalog.mjs";
+import {createReviewedBrowserScope,reviewedBrowserReads} from "./reviewed_browser_reads.mjs";
+import {browserLogout} from "./native_logout.mjs";
+import {createEffectGate} from "./effect_gate.mjs";
+
+const origin="https://fixture.invalid",fingerprint="a".repeat(64);
+function fixture(overrides={}){
+ const page=new EventEmitter();
+ const state={auth:true,identity:true,binding:fingerprint,origin,closed:0,evaluations:[],notifications:new EventEmitter()};
+ page.url=()=>state.origin;
+ page.evaluate=async(fn,args)=>{
+   state.evaluations.push(fn===browserLogout?"logout":args.op.id);
+   if(fn===browserLogout){state.auth=false;return "HTTP_SUCCESS";}
+   assert.equal(fn,browserRead);
+   if(args.op.id==="auth.status")return {authenticated:state.auth};
+   if(args.denial)return {denied:!state.auth};
+   assert.equal(args.op.id,"user.current");
+   return {authenticated:state.auth,current_user_read:state.auth,identity_match:state.identity,
+     ...(args.binding===null?{binding:state.binding}:{})};
+ };
+ const binding=bindPlaywrightSession({page,origin,account:"fixture",createSessionAuth:createDpSessionAuth,createAdapter:createDpAdapter,
+   revokeHuman:async()=>true,closeBrowser:async()=>{state.closed++;state.notifications.emit("cleanup");},
+   onClosed:()=>state.notifications.emit("revoked"),loginTtlMs:30000,sessionTtlMs:30000,...overrides});
+ return {binding,page,state};
+}
+
+test("Playwright proof stays dark until one human revocation is acknowledged",async()=>{
+ let release,calls=0;
+ const {binding,state}=fixture({revokeHuman:()=>{calls++;return new Promise(resolve=>{release=resolve;});}});
+ assert.deepEqual(await binding.proof.status(),{authenticated:false});
+ assert.equal(binding.evaluate,undefined);
+ assert.equal(binding.proof.evaluate,undefined);
+ assert.equal(binding.ui.evaluate,undefined);
+ assert.deepEqual(await binding.ui.snapshot(),{status:"AUTH_REQUIRED"});
+ const first=binding.returnControl(),second=binding.returnControl();
+ assert.equal(first,second);
+ await Promise.resolve();
+ assert.equal(calls,1);
+ assert.deepEqual(await binding.proof.status(),{authenticated:false});
+ assert.deepEqual(state.evaluations,[]);
+ release(true);
+ assert.equal(await first,true);
+ assert.deepEqual(await binding.proof.status(),{authenticated:true,current_user_read:true});
+ assert.deepEqual(await binding.logoutCurrent(),{native_logout_verified:true,post_logout_read_denied:true,logout_check:"PASS"});
+ assert.deepEqual(await binding.proof.status(),{authenticated:false,binding_invalid:true});
+ assert.equal(state.evaluations.filter(item=>item==="logout").length,1);
+ await binding.dispose();
+ assert.equal(state.closed,1);
+});
+
+test("native teardown revokes both reviewed browser scopes before asynchronous cleanup",async()=>{
+ const pin="sha256//"+Buffer.alloc(32).toString("base64");
+ const contract=(id,path)=>({id,origin,pin,build_sha256:buildDigest,reads:[{method:"GET",path,destination:"document"}]});
+ const scopes=reviewedBrowserReads([{...contract("ordinary","/equipment"),activation:"ordinary"},contract("manual","/manual")]);
+ for(const end of ["dispose","identity_mismatch"]){
+  const reviewedScope=createReviewedBrowserScope(scopes,origin,pin);
+  const {binding,state}=fixture({reviewedScope});
+  assert.equal(reviewedScope.document("/equipment"),false);
+  assert.equal(binding.reviewAvailable(),false);
+  assert.equal(await binding.returnControl(),true);
+  assert.equal(binding.reviewAvailable(),true);
+  assert.equal(reviewedScope.document("/equipment"),true);
+  assert.equal(reviewedScope.activate("manual"),true);
+  let teardown;
+  if(end==="identity_mismatch"){
+   state.identity=false;
+   assert.equal((await binding.proof.status()).authenticated,false);
+  }else teardown=binding.dispose();
+  assert.equal(reviewedScope.document("/equipment"),false);
+  assert.equal(reviewedScope.document("/manual"),false);
+  assert.equal(binding.reviewAvailable(),false);
+  reviewedScope.enableOrdinary();
+  assert.equal(reviewedScope.activate("manual"),false);
+  assert.equal(reviewedScope.document("/equipment"),false);
+  await (teardown??binding.dispose());
+ }
+});
+
+test("identity mismatch, failed hand-back and unexpected page origin deny or revoke authority",async()=>{
+ const failed=fixture({revokeHuman:async()=>false});
+ assert.equal(await failed.binding.returnControl(),false);
+ await failed.binding.dispose();
+ assert.deepEqual(failed.state.evaluations,[]);
+ const changed=fixture();
+ assert.equal(await changed.binding.returnControl(),true);
+ changed.state.identity=false;
+ assert.deepEqual(await changed.binding.proof.status(),{authenticated:false,binding_invalid:true});
+ await changed.binding.dispose();
+ assert.ok(!changed.state.evaluations.includes("logout"));
+ const foreign=fixture();
+ assert.equal(await foreign.binding.returnControl(),true);
+ foreign.state.origin="https://other.invalid";
+ assert.deepEqual(await foreign.binding.proof.status(),{authenticated:false,binding_invalid:true});
+ await foreign.binding.dispose();
+ assert.ok(!foreign.state.evaluations.includes("logout"));
+});
+
+test("trusted sign-in readiness checks the approved identity and is invalidated by cancellation",async()=>{
+ const {binding,state}=fixture();
+ state.auth=false;
+ assert.equal(await binding.humanReady(),false);
+ state.auth=true;
+ state.identity=false;
+ assert.equal(await binding.humanReady(),false);
+ state.identity=true;
+ state.origin="https://other.invalid";
+ assert.equal(await binding.humanReady(),false);
+ state.origin=origin;
+ assert.equal(await binding.humanReady(),true);
+ assert.deepEqual(await binding.proof.status(),{authenticated:false});
+ const pending=binding.humanReady();
+ await binding.cancelHuman();
+ assert.equal(await pending,false);
+ assert.equal(await binding.returnControl(),false);
+ assert.equal(state.closed,1);
+ assert.equal(state.evaluations.filter(call=>call==="logout").length,1);
+ assert.equal(state.auth,false);
+});
+
+test("cancelling a verified human login never logs out a replacement native account",async()=>{
+ const {binding,state}=fixture();
+ assert.equal(await binding.humanReady(),true);
+ state.identity=false;
+ await binding.cancelHuman();
+ assert.ok(!state.evaluations.includes("logout"));
+ assert.equal(state.closed,1);
+});
+
+test("login and session expiration close the private browser and reject late hand-back",async()=>{
+ let release;
+ const login=fixture({loginTtlMs:10,sessionTtlMs:1000,revokeHuman:()=>new Promise(resolve=>{release=resolve;})});
+ const returned=login.binding.returnControl();
+ const loginCleanup=once(login.state.notifications,"cleanup");
+ const keepAlive=setTimeout(()=>{},1000);
+ try{
+   await loginCleanup;
+   release(true);
+   assert.equal(await returned,false);
+   assert.deepEqual(login.state.evaluations,[]);
+   const session=fixture({loginTtlMs:1000,sessionTtlMs:10});
+   const sessionCleanup=once(session.state.notifications,"cleanup");
+   assert.equal(await session.binding.returnControl(),true);
+   await sessionCleanup;
+   assert.deepEqual(await session.binding.proof.status(),{authenticated:false,binding_invalid:true});
+   assert.ok(session.state.evaluations.includes("logout"));
+ }finally{clearTimeout(keepAlive);}
+});
+
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+
+test("idle expiry: background status polling never extends a session, real tool use does, native expiry still caps it",async()=>{
+ const keepAlive=setTimeout(()=>{},5000);
+ try{
+  // 1. only background polling: closes at the idle limit
+  const ends=[];
+  const polled=fixture({sessionTtlMs:5000,idleTtlMs:150,onClosed:reason=>ends.push(reason)});
+  assert.equal(await polled.binding.returnControl(),true);
+  const started=Date.now(),cleanup=once(polled.state.notifications,"cleanup");
+  const poll=setInterval(()=>{
+   void polled.binding.proof.status();
+   void polled.binding.ui.navigate({surface:"unsupported"});
+   void polled.binding.readArtifact("00112233-4455-6677-8899-aabbccddeeff");
+  },30);
+  await cleanup;clearInterval(poll);
+  assert.ok(Date.now()-started<450,"polling or rejected tool use kept the session alive");
+  assert.equal(polled.state.closed,1);
+  assert.deepEqual(ends,["idle"]);
+  // 2. real activity inside the idle window keeps it open; silence then closes it
+  const used=fixture({sessionTtlMs:null,idleTtlMs:150});
+  assert.equal(await used.binding.returnControl(),true);
+  const begin=Date.now();
+  while(Date.now()-begin<500){
+   const result=await used.binding.proof.compareVisibleIdentifier();
+   assert.equal(result.authenticated,true);
+   await sleep(60);
+  }
+  assert.equal(used.state.closed,0);
+  await once(used.state.notifications,"cleanup");
+  assert.equal(used.state.closed,1);
+  // 3. the absolute session limit (native expiry) still wins over activity
+  const capped=fixture({sessionTtlMs:350,idleTtlMs:300});
+  assert.equal(await capped.binding.returnControl(),true);
+  const t0=Date.now(),done=once(capped.state.notifications,"cleanup");
+  const busy=setInterval(()=>{void capped.binding.proof.compareVisibleIdentifier().catch(()=>{});},50);
+  await done;clearInterval(busy);
+  assert.ok(Date.now()-t0<700,"activity extended past the native expiry");
+ }finally{clearTimeout(keepAlive);}
+});
+
+test("idle limit configuration is validated",()=>{
+ assert.throws(()=>fixture({sessionTtlMs:null}),/Invalid trusted Playwright binding/);
+ for(const idleTtlMs of [0,-1,1.5,"1",2**31])assert.throws(()=>fixture({idleTtlMs}),/Invalid trusted Playwright binding/);
+});
+
+test("native authenticated flag alone cannot activate verified phase or AI control",async()=>{
+ const calls=[];
+ const {binding,state}=fixture({onHumanAuthentication:(auth,verified)=>calls.push([auth,verified]),onControlVerified:()=>calls.push("AI")});
+ try{
+   state.identity=false;
+   assert.equal(await binding.humanReady(),false);
+   assert.deepEqual(calls,[[true,false]]);
+   state.identity=true;
+   assert.equal(await binding.humanReady(),true);
+   assert.deepEqual(calls,[[true,false],[true,true]]);
+   assert.equal(await binding.returnControl(),true);
+   assert.deepEqual(calls,[[true,false],[true,true],"AI"]);
+ }finally{await binding.dispose();}
+});
+
+test("hand-back recovery occurs before AI authority; identity is independently rechecked",async()=>{
+ for(const changed of [false,true]){
+   let calls=0,activated=0,fixtureBinding;
+   const {binding,state}=fixture({recoverInitialization:async()=>{
+     calls++;
+     assert.deepEqual(await fixtureBinding.proof.status(),{authenticated:false});
+     if(changed)state.binding="b".repeat(64);
+     return "REFRESHED";
+   },onControlVerified:()=>{activated++;}});
+   fixtureBinding=binding;
+   try{
+     assert.equal(await binding.humanReady(),true);
+     assert.equal(await binding.returnControl(),!changed);
+     assert.equal(await binding.returnControl(),!changed);
+     assert.equal(calls,1);
+     assert.equal(activated,changed?0:1);
+   }finally{await binding.dispose();}
+ }
+});
+
+test("a failed native proof revokes the prior verified initialization state",async()=>{
+ const states=[];
+ const {binding,page}=fixture({onHumanAuthentication:(auth,verified,tenant)=>states.push([auth,verified,tenant])});
+ try{
+   assert.equal(await binding.humanReady(),true);
+   const evaluate=page.evaluate;
+   page.evaluate=async()=>{throw Error("fixture proof failure");};
+   assert.equal(await binding.humanReady(),false);
+   assert.deepEqual(states.map(([auth,verified])=>[auth,verified]),[[true,true],[null,false]]);
+   page.evaluate=evaluate;
+   assert.equal(await binding.humanReady(),true);
+ }finally{await binding.dispose();}
+});
+
+test("universal session exposes authentication proof without composing DP-native operations",async()=>{
+ const {binding}=fixture({policyProfile:"universal",createAdapter:()=>assert.fail("unexpected adapter composition"),effectGate:{clearGrants(){}}});
+ try{
+  assert.equal(await binding.returnControl(),true);
+  assert.deepEqual(await binding.proof.status(),{authenticated:true,current_user_read:true});
+  assert.deepEqual(Object.keys(binding.proof),["status","compareVisibleIdentifier"]);
+  assert.equal(binding.executeNativeOperation,undefined);
+  assert.equal(binding.ui.inspect_object,undefined);
+  assert.equal(binding.ui.search_events,undefined);
+  assert.equal(binding.ui.click,undefined);
+ }finally{await binding.dispose();}
+});
+
+test("generic browser control waits for a loaded approved page and exclusive viewer revocation",async()=>{
+ for(const revoked of [false,true]){
+   let release;
+   const page=new EventEmitter();
+   let visibleOrigin="about:blank",loaded=false;
+   page.url=()=>visibleOrigin;
+   page.evaluate=async(_check,expectedOrigin)=>loaded&&new URL(visibleOrigin).origin===expectedOrigin;
+   const binding=bindPlaywrightSession({page,origin,generic:true,policyProfile:"universal",effectGate:createEffectGate(),
+     revokeHuman:()=>new Promise(resolve=>{release=resolve;}),closeBrowser:async()=>{},
+     loginTtlMs:30000,sessionTtlMs:30000});
+   try{
+     assert.equal(await binding.humanReady(),false);
+     visibleOrigin=origin;
+     assert.equal(await binding.humanReady(),false);
+     loaded=true;
+     assert.equal(await binding.humanReady(),true);
+     const returned=binding.returnControl();
+     await Promise.resolve();
+     assert.equal(await binding.browserControlAvailable(),false);
+     assert.deepEqual(await binding.ui.snapshot(),{status:"AUTH_REQUIRED"});
+     release(revoked);
+     assert.equal(await returned,revoked);
+     assert.equal(await binding.browserControlAvailable(),revoked);
+     assert.equal((await binding.proof.status()).current_user_read,undefined);
+     visibleOrigin="https://other.invalid";
+     assert.equal(await binding.browserControlAvailable(),false);
+   }finally{await binding.dispose();}
+ }
+});
+
+test("C02 a transient DP probe failure keeps the browser and its authority; an explicit denial or another identity still ends it",async()=>{
+ // Transient: the probe cannot reach the DP (network error, timeout, 502/503). Nothing is concluded about the login.
+ {
+  const {binding,page,state}=fixture();
+  try{
+   assert.equal(await binding.humanReady(),true);assert.equal(await binding.returnControl(),true);
+   assert.deepEqual(await binding.proof.status(),{authenticated:true,current_user_read:true});
+   const evaluate=page.evaluate;
+   page.evaluate=async()=>{throw Error("page.evaluate: Error: Native upstream unavailable");};
+   await assert.rejects(binding.proof.status(),error=>error?.code==="UPSTREAM_UNAVAILABLE");
+   await assert.rejects(binding.proof.status(),error=>error?.code==="UPSTREAM_UNAVAILABLE");
+   await sleep(30);
+   assert.equal(state.closed,0,"the browser is kept");
+   page.evaluate=evaluate;
+   assert.deepEqual(await binding.proof.status(),{authenticated:true,current_user_read:true},"the same binding recovers");
+   assert.equal(state.closed,0);
+  }finally{await binding.dispose();}
+ }
+ // Terminal, exactly as before: explicit unauthenticated, a different identity, or an unclassified proof failure.
+ for(const [label,arrange] of [
+   ["explicit denial",({state})=>{state.auth=false;}],
+   ["different identity",({state})=>{state.identity=false;}],
+   ["unclassified failure",({page})=>{page.evaluate=async()=>{throw Error("Execution context was destroyed");};}],
+ ]){
+  const f=fixture();
+  try{
+   assert.equal(await f.binding.humanReady(),true);assert.equal(await f.binding.returnControl(),true);
+   arrange(f);
+   assert.equal((await f.binding.proof.status().catch(()=>({authenticated:false}))).authenticated,false,label);
+   await sleep(30);
+   assert.equal(f.state.closed,1,label+" ends the browser");
+  }finally{await f.binding.dispose();}
+ }
+});
+
+test("UB13 hand-back verifies the selected app tab and a surviving tab keeps the binding live",async t=>{
+ const context=new EventEmitter(),pages=new Set();
+ context.pages=()=>[...pages];
+ function open(url,parent=null){
+   const page=new EventEmitter(),frame={};
+   page.url=()=>url;
+   page.mainFrame=()=>frame;
+   page.opener=async()=>parent;
+   page.isClosed=()=>!pages.has(page);
+   page.evaluate=async(_fn,expected)=>new URL(url).origin===expected;
+   page.commit=next=>{url=next;page.emit("framenavigated",frame);};
+   page.close=async()=>{pages.delete(page);page.emit("close");};
+   pages.add(page);
+   context.emit("page",page);
+   parent?.emit("popup",page);
+   return page;
+ }
+ const initial=open(origin+"/login");
+ const tabs=createNativePageRegistry(context,origin);
+ const chosen=open("about:blank",initial),authentication=open("https://idp.invalid/confirm",initial);
+ authentication.commit(origin+"/callback");
+ const abandoned=open("about:blank",initial);
+ const id=tabs.find(chosen).id;
+ assert.equal(tabs.find(chosen).origin,null);
+ assert.equal(tabs.find(chosen).opener,tabs.find(initial).id);
+ chosen.commit(origin+"/app");
+ assert.equal(tabs.find(chosen).id,id);
+ assert.equal(tabs.find(chosen).origin,origin);
+ let closed=0;
+ const binding=bindPlaywrightSession({page:initial,origin,context,tabs,generic:true,policyProfile:"universal",
+   effectGate:createEffectGate(),revokeHuman:async()=>true,closeBrowser:async()=>{},onClosed:()=>{closed++;},
+   loginTtlMs:30000,sessionTtlMs:30000});
+ t.after(()=>binding.dispose());
+ assert.equal(await binding.humanReady(abandoned),false);
+ await initial.close();
+ assert.equal(await binding.returnControl(chosen),true);
+ assert.equal(authentication.isClosed(),true);
+ assert.equal(abandoned.isClosed(),true);
+ assert.deepEqual(binding.listPages().map(entry=>entry.id),[id]);
+ const next=open(origin+"/next",chosen);
+ const selected=binding.listPages().find(entry=>entry.id===id);
+ chosen.emit("crash");
+ assert.equal(closed,0);
+ assert.equal(binding.browserControlAvailable(),true);
+ assert.deepEqual(await selected.ui.snapshot(),{status:"AUTH_REQUIRED"});
+ await next.close();
+ assert.equal(closed,1);
+ assert.deepEqual(binding.listPages(),[]);
+});
+
+test("UB14 a native session requires a fresh viewer revocation for reauthentication",async()=>{
+ const page=new EventEmitter();
+ page.url=()=>origin;
+ page.evaluate=async()=>true;
+ let viewerRevocations=0,release;
+ const binding=bindPlaywrightSession({page,origin,generic:true,policyProfile:"universal",effectGate:createEffectGate(),
+   revokeHuman:()=>++viewerRevocations===1?true:new Promise(resolve=>{release=resolve;}),
+   closeBrowser:async()=>{},loginTtlMs:30000,sessionTtlMs:null,idleTtlMs:30000});
+ try{
+   assert.equal(await binding.returnControl(),true);
+   assert.equal(binding.beginReauthentication(),true);
+   assert.equal(binding.browserControlAvailable(),false);
+   assert.equal((await binding.ui.snapshot()).status,"AUTH_REQUIRED");
+   assert.equal(await binding.humanReady(),true);
+   const returned=binding.returnControl();
+   await Promise.resolve();
+   assert.equal(binding.browserControlAvailable(),false);
+   release(true);
+   assert.equal(await returned,true);
+   assert.equal(binding.browserControlAvailable(),true);
+   assert.equal(viewerRevocations,2);
+ }finally{await binding.dispose();}
+});

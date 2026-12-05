@@ -1,0 +1,424 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {createServer} from "node:http";
+import {once} from "node:events";
+import {chromium} from "playwright";
+import {createBrowserNavigation} from "./playwright_navigation.mjs";
+import {createEffectGate} from "./effect_gate.mjs";
+import {dpBrowserSurfaces} from "./dp_browser_surfaces.mjs";
+
+const origin="https://fixture.invalid";
+const document=`<main><h1>Event overview</h1>
+<table><thead><tr><th>Severity</th></tr></thead><tbody><tr><td>Info</td></tr></tbody></table>
+<button>Duplicate</button><button>Duplicate</button><button hidden>Invisible marker</button>
+<input aria-label="Search" value="synthetic-form-secret">
+<label>Alert source <input value="fixture-source-secret"></label>
+<span id="filter-label">Score range</span><input aria-labelledby="filter-label" value="fixture-range-secret">
+<input aria-label="Current fixture-derived-secret" value="fixture-derived-secret">
+<a href="https://elsewhere.invalid/?token=fixture">Related details</a></main>`;
+
+const createDpNavigation=(page,origin,verify,options)=>
+ createBrowserNavigation(page,origin,verify,{...options,product:dpBrowserSurfaces});
+
+test("pinned Chromium provides scoped semantic observations and exact ephemeral references",{timeout:30000},async t=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const context=await browser.newContext({serviceWorkers:"block",acceptDownloads:false});
+   await context.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:document}));
+   const page=await context.newPage(),foreign=await context.newPage();
+   let authenticated=true,proofs=0;
+   const verify=async()=>{proofs++;return {authenticated};};
+   const ui=createDpNavigation(page,origin,verify),other=createDpNavigation(foreign,origin,verify);
+   await Promise.all([page.goto(origin+"/home"),foreign.goto(origin+"/home")]);
+   const started=performance.now();
+   const legacy=await ui.snapshot();
+   const legacyMs=performance.now()-started;
+   const semanticStart=performance.now();
+   const view=await ui.observe({view:"compact"});
+   const observeMs=performance.now()-semanticStart;
+   assert.equal(view.status,"OK");
+   const {revision,items}=view.data;
+   assert.ok(items.some(node=>node.role==="heading"&&node.name==="Event overview"));
+   assert.ok(items.some(node=>node.role==="columnheader"&&node.name==="Severity"));
+   assert.ok(items.some(node=>node.role==="textbox"&&node.name==="Search"));
+   assert.ok(items.some(node=>node.role==="textbox"&&node.name==="Alert source"));
+   assert.ok(items.some(node=>node.role==="textbox"&&node.name==="Score range"));
+   assert.ok(items.some(node=>node.role==="textbox"&&node.name===undefined&&node.ref));
+   const json=JSON.stringify(view);
+   assert.doesNotMatch(json,/synthetic-form-secret|fixture-(?:source|range|derived)-secret|Invisible marker|elsewhere\.invalid|aria-ref|e[0-9]+":/u);
+   assert.ok(Buffer.byteLength(json)<16384);
+   const buttons=items.filter(node=>node.role==="button"&&node.name==="Duplicate");
+   assert.equal(buttons.length,2);
+   assert.notEqual(buttons[0].ref,buttons[1].ref);
+   const ref=buttons[0].ref;
+   const resolveStart=performance.now();
+   const first=await ui.inspect_ref({revision,ref});
+   const resolveMs=performance.now()-resolveStart;
+   assert.equal(first.status,"OK");
+   const second=await ui.inspect_ref({revision,ref:buttons[1].ref});
+   assert.equal(second.status,"OK");
+   assert.ok(second.data.box.x>first.data.box.x);
+   const otherView=await other.observe({view:"interactive"});
+   assert.equal(otherView.status,"OK");
+   assert.ok(otherView.data.items.every(node=>["button","textbox","link"].includes(node.role)));
+   assert.deepEqual(await other.inspect_ref({revision,ref}),{status:"STALE_REFERENCE"});
+   await page.getByRole("button",{name:"Duplicate"}).first().evaluate(element=>element.remove());
+   assert.deepEqual(await ui.inspect_ref({revision,ref}),{status:"STALE_REFERENCE"});
+   assert.equal((await ui.inspect_ref({revision,ref:buttons[1].ref})).status,"OK");
+   await page.goto(origin+"/home");
+   assert.deepEqual(await ui.inspect_ref({revision,ref:buttons[1].ref}),{status:"STALE_REFERENCE"});
+   const next=await ui.observe({view:"interactive"});
+   assert.equal(next.status,"OK");
+   assert.ok(next.data.items[0]?.ref,"main document references are rebuilt after reload");
+   await page.locator("main").evaluate(element=>element.insertAdjacentHTML("beforeend",'<iframe srcdoc="<h1>Foreign frame</h1>"></iframe>'));
+   assert.deepEqual(await ui.inspect_ref({revision:next.data.revision,ref:next.data.items[0].ref}),{status:"FORBIDDEN"});
+   await page.locator("iframe").evaluate(element=>element.remove());
+   await page.locator("main").evaluate(element=>element.insertAdjacentHTML("beforeend",'<input type="password" value="reviewed secret">'));
+   assert.deepEqual(await ui.inspect_ref({revision:next.data.revision,ref:next.data.items[0].ref}),{status:"FORBIDDEN"});
+   assert.deepEqual(await ui.observe({view:"compact"}),{status:"FORBIDDEN"});
+   authenticated=false;
+   assert.deepEqual(await ui.observe({view:"compact"}),{status:"AUTH_REQUIRED"});
+   t.diagnostic(JSON.stringify({legacy_ms:legacyMs,observe_ms:observeMs,resolve_ms:resolveMs,
+     legacy_bytes:Buffer.byteLength(JSON.stringify(legacy)),observe_bytes:Buffer.byteLength(json),observed_nodes:items.length,
+     fixture_identity_checks:proofs}));
+   await context.close();
+   assert.equal(browser.contexts().length,0);
+ }finally{await browser.close();}
+});
+
+test("reference actions use the exact observed element and verify a native UI outcome",{timeout:30000},async()=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage();
+   const gate=createEffectGate();
+   let effects=0;
+   await page.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:`<!doctype html>
+     <main><div role="tablist">
+       <button role="tab" aria-selected="true">Analysis</button>
+       <button role="tab" aria-selected="false">Timeline</button>
+       <button role="tab" aria-selected="false">Unknown</button>
+     </div><input placeholder="Filter cases" type="search">
+     <div role="textbox" contenteditable aria-label="Case note"></div>
+     <button onclick="fetch('/fixture-effect',{method:'POST'})">Update cases</button>
+     <button onclick="fetch('/fixture-effect',{method:'POST'})">Search</button>
+     <button onmouseenter="document.getElementById('local-tools').hidden=false">Case tools</button>
+     <nav id="local-tools" role="menu" hidden><button role="menuitem">Open filters</button>
+       <button role="menuitemcheckbox" aria-checked="false" onclick="this.setAttribute('aria-checked','true')">Only active</button>
+     </nav>
+     <div role="tree"><button role="treeitem" aria-expanded="false"
+      onkeydown="if(event.key==='ArrowRight')this.setAttribute('aria-expanded','true')">Event categories</button></div>
+     <button style="display:block;margin-top:1800px">Far action</button></main>
+     <script>document.querySelectorAll("[role=tab]").forEach(tab=>tab.addEventListener("click",()=>{
+       window.clicked=tab.textContent;
+       if (tab.textContent !== "Analysis") {
+         document.querySelector("[aria-selected=true]").setAttribute("aria-selected","false");
+         tab.setAttribute("aria-selected","true");
+       }
+     }))</script>`}));
+   await page.route(origin+"/fixture-effect",route=>{
+     const request=route.request();
+     const allowed=gate.allow({url:new URL(request.url()),method:request.method()});
+     if(!allowed)return route.abort("blockedbyclient");
+     effects++;
+     return route.fulfill({status:204});
+   });
+   await page.goto(origin+"/cases");
+   const verify=async()=>({authenticated:true});
+   const ui=createDpNavigation(page,origin,verify,{effectGate:gate});
+   let observed=await ui.observe({view:"interactive"});
+   const get=(name,kind="select")=>({kind,revision:observed.data.revision,
+     ref:observed.data.items.find(item=>item.name===name)?.ref});
+   const timeline=get("Timeline");
+   const unknown=get("Unknown");
+   assert.equal((await ui.act_ref({...unknown,kind:"wait"})).data.outcome,"VISIBLE_STABLE");
+   assert.equal((await ui.act_ref(unknown)).data.outcome,"TAB_SELECTED");
+   assert.equal(await page.getByRole("tab",{name:"Unknown"}).getAttribute("aria-selected"),"true");
+   const blocked=await ui.act_ref(get("Update cases","click"));
+   assert.equal(blocked.status,"EFFECT_BLOCKED");
+   assert.equal(blocked.data.blocked.length,1);
+   assert.equal(blocked.data.blocked[0].method,"POST");
+   assert.match(blocked.data.blocked[0].path,/^route:[a-f0-9]{24}$/u);
+   assert.equal(effects,0);
+   const button=page.getByRole("tab",{name:"Timeline",exact:true});
+   await button.evaluate(element=>{element.disabled=true;});
+   assert.deepEqual(await ui.act_ref(timeline),{status:"CONTROL_NOT_READY"});
+   await button.evaluate(element=>{element.disabled=false;element.after(element.cloneNode(true));});
+   assert.equal((await ui.act_ref(timeline)).data.outcome,"TAB_SELECTED");
+   assert.equal(await page.getByRole("tab",{name:"Timeline",exact:true}).last().getAttribute("aria-selected"),"false");
+   await page.getByRole("tab",{name:"Timeline",exact:true}).last().evaluate(element=>element.remove());
+   assert.equal(await button.getAttribute("aria-selected"),"true");
+   assert.equal((await ui.act_ref(timeline)).data.outcome,"ALREADY_SELECTED");
+   assert.deepEqual(await ui.act_ref(get("Analysis")),{status:"OUTCOME_UNVERIFIED"});
+   await button.evaluate(element=>element.replaceWith(element.cloneNode(true)));
+   assert.deepEqual(await ui.act_ref(timeline),{status:"STALE_REFERENCE"});
+
+   await page.goto(origin+"/cases");
+   observed=await ui.observe({view:"interactive"});
+   const field=observed.data.items.find(item=>item.role==="searchbox");
+   assert.equal((await ui.act_ref({revision:observed.data.revision,ref:field.ref,kind:"fill",text:"example query"})).data.outcome,"VALUE_CONFIRMED");
+   assert.equal(await page.getByPlaceholder("Filter cases").inputValue(),"example query");
+   const note=get("Case note","fill");
+   const edited=await ui.act_ref({...note,text:"fixture note value"});
+   assert.equal(edited.data.outcome,"VALUE_CONFIRMED");
+   assert.equal(await page.getByRole("textbox",{name:"Case note"}).textContent(),"fixture note value");
+   assert.doesNotMatch(JSON.stringify(await ui.observe({view:"compact"})),/fixture note value/);
+   observed=await ui.observe({view:"interactive"});
+   assert.equal((await ui.act_ref(get("Case tools","hover"))).data.outcome,"DISPATCHED");
+   assert.equal(await page.getByRole("menuitem",{name:"Open filters"}).isVisible(),true);
+   observed=await ui.observe({view:"interactive"});
+   const selected=await ui.act_ref({...get("Only active","check"),checked:true});
+   assert.equal(selected.data.outcome,"STATE_CONFIRMED");
+   const expanded=await ui.act_ref({...get("Event categories","press"),key:"ArrowRight"});
+   assert.equal(expanded.data.outcome,"DISPATCHED");
+   const afterMenu=await ui.observe({view:"interactive"});
+   assert.ok(afterMenu.data.items.some(item=>item.role==="menuitemcheckbox"&&item.name==="Only active"&&item.checked===true));
+   assert.ok(afterMenu.data.items.some(item=>item.role==="treeitem"&&item.name==="Event categories"&&item.expanded===true));
+   observed=afterMenu;
+   assert.ok((await page.getByRole("button",{name:"Far action"}).boundingBox()).y>720);
+   assert.equal((await ui.act_ref(get("Far action","scroll"))).data.outcome,"IN_VIEW");
+   assert.ok((await page.getByRole("button",{name:"Far action"}).boundingBox()).y<720);
+   await page.goto(origin+"/home");
+   const shortcut=await ui.click({control:"search"});
+   assert.equal(shortcut.status,"EFFECT_BLOCKED");
+   assert.deepEqual(shortcut.data.blocked.map(({method,path})=>({method,path})),[{method:"POST",path:blocked.data.blocked[0].path}]);
+   assert.equal(effects,0);
+ }finally{await browser.close();}
+});
+
+test("render readiness requires exact visible evidence on the same approved object",{timeout:30000},async()=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage();
+   await page.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:`<!doctype html>
+     <main aria-busy="true"><h1>Case overview</h1>
+     <button role="tab" aria-selected="false">Timeline</button>
+     <section id="results"></section></main>`}));
+   await page.goto(origin+"/cases/case-detail/case-1");
+   let allowed=true;
+   const ui=createDpNavigation(page,origin,async()=>({authenticated:allowed}));
+   const target={surface:"case_detail",id:"case-1"};
+   const heading={role:"heading",name:"Case overview"};
+   const timeline={role:"tab",name:"Timeline",selected:true};
+   const check=(witnesses,wait_ms=0)=>ui.ready({target,witnesses,wait_ms});
+   assert.equal((await check([heading])).data.state,"LOADING");
+   assert.deepEqual(await ui.ready({target:{...target,id:"case-2"},witnesses:[heading],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED"});
+   await page.locator("main").evaluate(node=>{
+     setTimeout(()=>{
+       node.querySelector("[role=tab]").setAttribute("aria-selected","true");
+       node.removeAttribute("aria-busy");
+     },60);
+   });
+   const state=await check([heading,timeline],1500);
+   assert.deepEqual(state,{status:"OK",data:{surface:"case_detail",object:{kind:"case",id:"case-1"},state:"READY",
+     witnesses_confirmed:2,witnesses_required:2}});
+   assert.equal((await check([{role:"heading",name:"Unobserved case"}])).data.state,"PARTIAL");
+   await page.locator("h1").evaluate(node=>node.after(node.cloneNode(true)));
+   assert.equal((await check([heading])).data.state,"PARTIAL");
+   await page.locator("main").evaluate(node=>node.insertAdjacentHTML("beforeend",'<input type="password">'));
+   assert.deepEqual(await check([heading]),{status:"FORBIDDEN"});
+   allowed=false;
+   assert.deepEqual(await check([heading]),{status:"AUTH_REQUIRED"});
+ }finally{await browser.close();}
+});
+
+test("readiness waits for a unique witness inside a reviewed direct frame",{timeout:30000},async()=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage();
+   await page.route(origin+"/**",route=>{
+     const path=new URL(route.request().url()).pathname;
+     const body=path==="/fixture-frame"?'<section aria-busy="true"><h2>Equipment loaded</h2></section>':
+       path==="/fixture-unreviewed"?'<h2>Equipment loaded</h2>':
+       '<main><h1>Dashboard</h1><iframe src="/fixture-frame"></iframe></main>';
+     return route.fulfill({contentType:"text/html",body});
+   });
+   await page.goto(origin+"/home");
+   const ui=createDpNavigation(page,origin,async()=>({authenticated:true}),{
+     approvedFrame:url=>url===origin+"/fixture-frame"});
+   const input={target:{surface:"dashboard"},witnesses:[{role:"heading",name:"Equipment loaded"}],wait_ms:0};
+   assert.equal((await ui.ready(input)).data.state,"LOADING");
+   const inside=page.frameLocator("iframe").locator("section");
+   await inside.evaluate(node=>setTimeout(()=>node.removeAttribute("aria-busy"),100));
+   assert.equal((await ui.ready({...input,wait_ms:1500})).data.state,"READY");
+   await page.locator("main").evaluate(node=>{
+     const heading=document.createElement("h2");
+     heading.textContent="Equipment loaded";
+     node.append(heading);
+   });
+   assert.equal((await ui.ready(input)).data.state,"PARTIAL");
+   await page.locator("iframe").evaluate(node=>node.src="/fixture-unreviewed");
+   await page.frameLocator("iframe").getByRole("heading").waitFor();
+   assert.deepEqual(await ui.ready(input),{status:"FORBIDDEN"});
+ }finally{await browser.close();}
+});
+
+test("semantic deltas are smaller and valid only for the preceding scoped revision",{timeout:30000},async t=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage();
+   await page.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:document}));
+   await page.goto(origin+"/home");
+   const ui=createDpNavigation(page,origin,async()=>({authenticated:true}));
+   const {data:before}=await ui.observe({view:"compact"});
+   const originalRef=before.items.find(item=>item.name==="Duplicate").ref;
+   const heading=page.getByRole("heading",{name:"Event overview"});
+   await heading.evaluate(element=>{element.textContent="Updated overview";});
+   const {data:change}=await ui.observe({view:"compact",since:before.revision});
+   assert.equal(change.format,"delta");
+   assert.equal(change.base_revision,before.revision);
+   assert.ok(change.items.some(item=>item.name==="Updated overview"));
+   const items=[...before.items];
+   items.splice(change.start,change.delete_count,...change.items);
+   assert.ok(items.some(item=>item.ref===originalRef));
+   assert.ok(!items.some(item=>item.name==="Event overview"));
+   assert.equal((await ui.inspect_ref({revision:change.revision,ref:originalRef})).status,"OK");
+   assert.deepEqual(await ui.inspect_ref({revision:before.revision,ref:originalRef}),{status:"STALE_REFERENCE"});
+   const unchanged=(await ui.observe({view:"compact",since:change.revision})).data;
+   assert.deepEqual([unchanged.format,unchanged.delete_count,unchanged.items],["delta",0,[]]);
+   await page.reload();
+   const full=(await ui.observe({view:"compact",since:unchanged.revision})).data;
+   assert.equal(full.format,"full");
+   assert.doesNotMatch(JSON.stringify(full),new RegExp(originalRef));
+   t.diagnostic(JSON.stringify({full_bytes:Buffer.byteLength(JSON.stringify(before)),
+     delta_bytes:Buffer.byteLength(JSON.stringify(change)),unchanged_bytes:Buffer.byteLength(JSON.stringify(unchanged))}));
+ }finally{await browser.close();}
+});
+
+test("typed browser batches preflight all steps, keep one browser reservation and stop on failed evidence",{timeout:30000},async t=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage();
+   await page.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:document}));
+   await page.goto(origin+"/home");
+   let checks=0,authorized=true;
+   const verify=async()=>{checks++;return {authenticated:authorized};};
+   const ui=createDpNavigation(page,origin,verify);
+   const target={surface:"case_detail",id:"case-1"};
+   const navigate={op:"navigate",args:target};
+   const ready={op:"ready",args:{target,wait_ms:0,witnesses:[{role:"heading",name:"Event overview"}]},expect:target};
+   const observe={op:"observe",args:{view:"compact"}};
+   const invalid=await ui.batch({steps:[navigate,{op:"evaluate",args:{script:"throw true"}}]});
+   assert.deepEqual(invalid,{status:"INVALID_INPUT"});
+   assert.equal(page.url(),origin+"/home");
+   assert.equal(checks,0);
+
+   const start=performance.now();
+   const complete=await ui.batch({steps:[navigate,ready,observe]});
+   const batchMs=performance.now()-start;
+   assert.equal(complete.status,"OK");
+   assert.equal(complete.data.complete,true);
+   assert.equal(complete.data.results[1].data.state,"READY");
+   assert.ok(complete.data.results[2].data.items.length);
+   assert.equal(checks,6);
+   const standalone=performance.now();
+   await ui.navigate(target);
+   await ui.ready(ready.args);
+   await ui.observe(observe.args);
+   t.diagnostic(JSON.stringify({batch_calls:1,single_calls:3,batch_ms:batchMs,single_ms:performance.now()-standalone}));
+
+   const precondition=await ui.batch({steps:[{...observe,expect:{...target,id:"other"}},{op:"navigate",args:{surface:"dashboard"}}]});
+   assert.deepEqual([precondition.data.complete,precondition.data.stopped_at,precondition.data.stop_reason],[false,0,"PRECONDITION_FAILED"]);
+   assert.ok(page.url().endsWith("/case-1"));
+   const waiting=ui.batch({steps:[{...ready,args:{...ready.args,wait_ms:200,witnesses:[{role:"heading",name:"Missing"}]}},
+     {op:"navigate",args:{surface:"dashboard"}}]});
+   assert.deepEqual(await ui.snapshot(),{status:"BROWSER_BUSY"});
+   const partial=await waiting;
+   assert.deepEqual([partial.data.complete,partial.data.stopped_at,partial.data.stop_reason],[false,0,"PARTIAL"]);
+   assert.ok(page.url().endsWith("/case-1"));
+   authorized=false;
+   assert.deepEqual(await ui.batch({steps:[observe]}),{status:"AUTH_REQUIRED"});
+ }finally{await browser.close();}
+});
+
+test("dynamic link refs reach only the originally observed, reviewed DP GET destination",{timeout:30000},async()=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ const requests=[];
+ const source=`<!doctype html><main>
+   <a href="/cases/case-detail/case-1" onclick="fetch('/unreviewed-click')">Open Case</a>
+   <a href="/cases/case-detail/redirected">Redirected Case</a>
+   <a href="/cases/case-detail/case-filter">Redirected Filter</a>
+   <a href="https://foreign.invalid/cases">Foreign Cases</a>
+   <a href="/alerts?unreviewed=value">Alter Filter</a>
+   <a href="/api/cases">API Link</a>
+   </main>`;
+ const server=createServer((req,res)=>{
+   if(req.url==="/favicon.ico")return res.writeHead(404).end();
+   requests.push([req.method,req.url]);
+   if(req.url==="/cases/case-detail/redirected")return res.writeHead(302,{location:"/cases/case-detail/different"}).end();
+   if(req.url==="/cases/case-detail/case-filter")return res.writeHead(302,{location:"/cases/case-detail/case-filter?unreviewed=value"}).end();
+   return res.writeHead(200,{"content-type":"text/html"}).end(req.url==="/home"?source:"<main>Fixture case</main>");
+ }).listen(0,"127.0.0.1");
+ try{
+   await once(server,"listening");
+   const origin="http://127.0.0.1:"+server.address().port;
+   const page=await browser.newPage();
+   await page.goto(origin+"/home");
+   const ui=createDpNavigation(page,origin,async()=>({authenticated:true}));
+   let observed=(await ui.observe({view:"interactive"})).data;
+   const open=name=>ui.act_ref({kind:"open",revision:observed.revision,ref:observed.items.find(item=>item.name===name).ref});
+   for(const name of ["Foreign Cases","Alter Filter","API Link"])
+     assert.deepEqual(await open(name),{status:"EFFECT_NOT_REVIEWED"});
+   assert.deepEqual(requests,[["GET","/home"]]);
+   const caseLink=page.getByRole("link",{name:"Open Case"});
+   await caseLink.evaluate(node=>node.setAttribute("aria-disabled","true"));
+   assert.deepEqual(await open("Open Case"),{status:"CONTROL_NOT_READY"});
+   await caseLink.evaluate(node=>node.removeAttribute("aria-disabled"));
+   await caseLink.evaluate(node=>node.setAttribute("href","/cases/case-detail/case-2"));
+   assert.deepEqual(await open("Open Case"),{status:"STALE_REFERENCE"});
+   assert.deepEqual(requests,[["GET","/home"]]);
+   await caseLink.evaluate(node=>node.setAttribute("href","/cases/case-detail/case-1"));
+   observed=(await ui.observe({view:"interactive"})).data;
+   assert.deepEqual(await open("Open Case"),{status:"OK",data:{surface:"case_detail",object:{kind:"case",id:"case-1"}}});
+   assert.deepEqual(requests,[["GET","/home"],["GET","/cases/case-detail/case-1"]]);
+   await page.goto(origin+"/home");
+   observed=(await ui.observe({view:"interactive"})).data;
+   assert.deepEqual(await open("Redirected Case"),{status:"SURFACE_NOT_OBSERVED"});
+   assert.equal(page.url(),origin+"/home");
+   observed=(await ui.observe({view:"interactive"})).data;
+   assert.deepEqual(await open("Redirected Filter"),{status:"SURFACE_NOT_OBSERVED"});
+   assert.equal(page.url(),origin+"/home");
+   assert.deepEqual(requests.slice(-6),[
+    ["GET","/cases/case-detail/redirected"],["GET","/cases/case-detail/different"],["GET","/home"],
+    ["GET","/cases/case-detail/case-filter"],["GET","/cases/case-detail/case-filter?unreviewed=value"],["GET","/home"]
+   ]);
+ }finally{
+   await browser.close();
+   await new Promise(resolve=>server.close(resolve));
+ }
+});
+
+test("generic SPA action recovers its last approved page without redispatch or unreviewed network requests",{timeout:30000},async()=>{
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true});
+ try{
+   const page=await browser.newPage(),gate=createEffectGate();
+   let homeHits=0,unreviewedHits=0,effects=0;
+   await page.route(origin+"/**",route=>{
+     const path=new URL(route.request().url()).pathname;
+     if(path!=="/home"){unreviewedHits++;return route.abort();}
+     homeHits++;
+     return route.fulfill({contentType:"text/html",body:`<h1>Dashboard</h1>
+       <button onclick="history.pushState(null,'','/unknown-page')">Open new page</button>
+       <button onclick="document.querySelector('h1').textContent='New view'">Local view</button>`});
+   });
+   await page.goto(origin+"/home");
+   await page.exposeFunction("fixtureClick",()=>{effects++;});
+   await page.getByRole("button",{name:"Open new page"}).evaluate(node=>{
+     node.addEventListener("click",()=>window.fixtureClick());
+   });
+   const ui=createDpNavigation(page,origin,async()=>({authenticated:true}),{effectGate:gate});
+   const view=await ui.observe({view:"interactive"});
+   const ref=view.data.items.find(item=>item.name==="Open new page").ref;
+   const result=await ui.act_ref({kind:"click",revision:view.data.revision,ref});
+   assert.equal(result.status,"SURFACE_NOT_OBSERVED");
+   assert.equal(page.url(),origin+"/home");
+   assert.equal(homeHits,2,"only the previous approved document was fetched");
+   assert.equal(unreviewedHits,0);
+   assert.equal(effects,1,"the control was not replayed");
+   assert.equal((await ui.act_ref({kind:"click",revision:view.data.revision,ref})).status,"STALE_REFERENCE");
+   const fresh=await ui.observe({view:"interactive"});
+   const local=fresh.data.items.find(item=>item.name==="Local view").ref;
+   assert.equal((await ui.act_ref({kind:"click",revision:fresh.data.revision,ref:local})).status,"OK");
+   assert.equal(await page.getByRole("heading").textContent(),"New view");
+   assert.equal(homeHits,2,"valid local interaction was not reloaded");
+ }finally{await browser.close();}
+});

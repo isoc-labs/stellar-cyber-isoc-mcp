@@ -1,0 +1,1114 @@
+import {createDpTargetPolicy} from "../mcp/dp_target.mjs";
+// G02-G05: Generic Browser Core against an independent web application that has no product adapter. Two revisions of
+// the same application (different routes, resource names, labels and API paths) are served by the test; the product
+// sources contain no route, label or control registration for either. Server-side counters prove effects; tool
+// results alone are never the evidence. Not a real DP: real product effects stay separate (G06).
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import https from "node:https";
+import express from "../mcp/node_modules/express/index.js";
+import {createBrowserWorkspace} from "../mcp/browser_workspace.mjs";
+import {createHash,randomUUID} from "node:crypto";
+import {chromium} from "playwright";
+import {createNativeHumanChannel} from "../mcp/native_human_channel.mjs";
+import {createRelayCertificate,openPinnedBrowserProxy} from "./pinned_browser_proxy.mjs";
+import {createEffectGate} from "./effect_gate.mjs";
+import {createBrowserNavigation} from "./playwright_navigation.mjs";
+import {createSessionArtifacts} from "./session_artifacts.mjs";
+import {fixtureBrowserCa} from "./fixture_browser_ca.mjs";
+import {startApp,startFixtureIdp} from "./generic_fixture_app.mjs";
+import {existsSync,readdirSync,readFileSync} from "node:fs";
+import {createReadMcpServer} from "../mcp/native_read_batch.mjs";
+import {Client} from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js";
+
+// Other test files run in parallel processes and create profile directories in the same tmpfs.
+// Pick the new profile whose owner marker names this process, never another test's directory.
+function ownProfile(before){
+  return readdirSync("/dev/shm").find(name=>{
+    if(!name.startsWith("isoc-playwright-")||before.has(name))return false;
+    try{return readFileSync("/dev/shm/"+name+"/.isoc-owner","utf8").startsWith(process.pid+" ");}catch{return false;}
+  });
+}
+import {InMemoryTransport} from "../mcp/node_modules/@modelcontextprotocol/sdk/dist/esm/inMemory.js";
+
+const openBinding=async options=>(await import("./playwright_binding.mjs")).openPlaywrightBinding(options);
+
+async function startPartner(host="127.0.0.1",credentials=null,port=0){
+ const {key,cert}=credentials??await createRelayCertificate();let hits=0;
+ const server=https.createServer({key,cert},(_q,r)=>{hits++;r.end("partner");});
+ await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(port,host,resolve);});
+ return {url:"https://"+host+":"+server.address().port+"/x",hits:()=>hits,close:()=>new Promise(resolve=>server.close(resolve))};
+}
+
+// One isolated browser session: relay + effect gate + Chromium context. `phase` mirrors the binding mode.
+async function openSession(app){
+ const gate=createEffectGate();
+ const blockedAtRelay=[];
+ const failures=[];
+ let phase="HUMAN";
+ const relay=await openPinnedBrowserProxy({origin:app.origin,pin:app.pin,requestMode:()=>phase,
+  onRequestFailure:failure=>failures.push(failure),allowRequest:request=>{
+   const ok=phase==="HUMAN"||gate.allow(request);
+   if(!ok)blockedAtRelay.push(request.method+" "+request.url.pathname);
+   return ok;
+ }});
+ let browser;
+ try{
+  browser=await chromium.launch({headless:true,chromiumSandbox:true,proxy:relay.proxy,args:[...relay.args]});
+  const context=await browser.newContext({viewport:{width:1000,height:700},serviceWorkers:"block",acceptDownloads:false});
+  const page=await context.newPage();
+  const verify=async()=>({authenticated:true});
+  const artifacts=createSessionArtifacts({origin:app.origin,verify});
+  const ui=createBrowserNavigation(page,app.origin,verify,{artifacts,effectGate:gate,
+    requestFailures:()=>failures.splice(0),captureAllowed:surface=>surface==="page"});
+  return {gate,page,ui,artifacts,blockedAtRelay,setPhase:value=>{phase=value;},
+    async close(){gate.close();artifacts.close();try{await browser.close();}finally{await relay.close();}}};
+ }catch(error){
+  try{await browser?.close();}finally{await relay.close();}
+  throw error;
+ }
+}
+function allowFixtureReads(session,cfg,...pages){
+ session.gate.permitReads(["/",cfg.start,cfg.base+"/items",cfg.base+"/history","/static",...pages]);
+}
+async function find(ui,role,name){
+ const seen=await ui.observe({view:"interactive"});
+ assert.equal(seen.status,"OK",JSON.stringify(seen));
+ const item=seen.data.items.find(entry=>entry.role===role&&entry.name===name);
+ assert.ok(item?.ref,"observed "+role+" "+name+" in "+JSON.stringify(seen.data).slice(0,300));
+ return {revision:seen.data.revision,ref:item.ref};
+}
+const act=async(ui,role,name,kind,extra={})=>ui.act_ref({kind,...await find(ui,role,name),...extra});
+
+test("UB09 generic production binding observes, acts and captures without adapter modules",{timeout:60000},async()=>{
+ const {registerHooks}=await import("node:module");
+ const {adapterFile,withoutAdapter}=await import("./adapter_boundary_fixture.mjs");
+ const hook=registerHooks(withoutAdapter(adapterFile));
+ let app,binding;
+ try{
+  const {openPlaywrightBinding:openBinding}=await import("./playwright_binding.mjs");
+  app=await startApp("a");
+  binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",
+   generic:true,policyProfile:"universal",loginTtlMs:30000,sessionTtlMs:30000,
+   attachHuman:async({page})=>{
+    await page.waitForLoadState("domcontentloaded");
+    return {revoke:async()=>true,close:async()=>{}};
+   }});
+  assert.equal(await binding.returnControl(),true);
+  const {ui}=binding;
+  assert.equal((await ui.navigate({surface:"page",path:"/preferences"})).status,"OK");
+  assert.equal((await act(ui,"button","Save preferences","click")).status,"OK");
+  assert.ok((await ui.snapshot()).data.items.some(item=>item.name==="Only owners can save preferences"));
+  assert.equal((await ui.capture({kind:"viewport"})).status,"OK");
+ }finally{
+  try{try{await binding?.dispose();}finally{await app?.close();}}finally{hook.deregister();}
+ }
+});
+
+test("UB02 universal browser dispatches an unseen control and shows the native denial",{timeout:60000},async()=>{
+ const app=await startApp("a"),target={surface:"page",path:"/preferences"};
+ try{
+  await withUniversalBinding(app,async({ui},viewer)=>{
+   assert.equal(await viewer.returnControl(),true);
+   assert.deepEqual(await ui.navigate(target),{status:"OK",data:{surface:"page"}});
+   assert.equal((await ui.ready({target,witnesses:[{role:"heading",name:"Preferences"}],wait_ms:0})).data?.state,"READY");
+   const snapshot=await ui.snapshot();
+   assert.equal(snapshot.status,"OK",JSON.stringify(snapshot));
+   assert.ok(snapshot.data.items.some(item=>item.name==="Save preferences"));
+   const [response,result]=await Promise.all([
+    viewer.page.waitForResponse(result=>result.request().method()==="POST",{timeout:5000}),
+    act(ui,"button","Save preferences","click")
+   ]);
+   assert.equal(response.status(),403);
+   assert.equal(result.status,"OK",JSON.stringify(result));
+   assert.ok(result.data?.request_failures.some(item=>item.source==="upstream"&&item.status===403),JSON.stringify(result));
+   const denied=await ui.snapshot();
+   assert.ok(denied.data?.items.some(item=>item.name==="Only owners can save preferences"),JSON.stringify(denied));
+  });
+ }finally{await app.close();}
+});
+
+for(const revision of ["a","b"]){
+ test(`G02 sign-in phase renders application revision ${revision} like an ordinary browser and accepts viewer input`,{timeout:90000},async()=>{
+  const partner=await startPartner(),app=await startApp(revision,partner.url);
+  const {key,cert,pin}=await createRelayCertificate();
+  const web=express(),viewServer=https.createServer({key,cert},web),controller=new AbortController();
+  let session,viewBrowser,channel;
+  try{
+   session=await openSession(app);
+   await session.page.goto(app.origin+"/",{waitUntil:"load"});
+   await session.page.locator("#list li").first().waitFor({timeout:15000});
+   // Async boot: POST read, GET fallback, script, stylesheet, font and image all arrived with no registration.
+   assert.ok(app.state.postReads>=1&&app.state.scripts>=1&&app.state.fonts>=1&&app.state.images>=1,JSON.stringify(app.state));
+   assert.deepEqual(session.blockedAtRelay,[]);
+   await new Promise((resolve,reject)=>{viewServer.once("error",reject);viewServer.listen(0,"127.0.0.1",resolve);});
+   const origin="https://127.0.0.1:"+viewServer.address().port;
+   channel=createNativeHumanChannel({origin,authorizeOwner:async req=>/(?:^|; )owner=([^;]+)/.exec(req.headers.cookie??"")?.[1]});
+   web.use("/native-login",channel.router);
+   const lease=channel.attach({page:session.page,owner:"owner-a",signal:controller.signal,returnControl:async()=>true});
+   viewBrowser=await chromium.launch({headless:true,chromiumSandbox:true,args:["--no-proxy-server","--ignore-certificate-errors-spki-list="+pin]});
+   const human=await viewBrowser.newContext({serviceWorkers:"block",viewport:{width:1300,height:1000}});
+   await human.addCookies([{name:"owner",value:"owner-a",url:origin}]);
+   const view=await human.newPage();
+   await view.goto(origin+"/native-login/"+lease.id+"/");
+   await view.waitForFunction(()=>document.getElementById("screen")?.naturalWidth>0,null,{timeout:20000});
+   const box=await session.page.locator("#f").boundingBox(),shot=await view.evaluate(()=>{const r=document.getElementById("screen").getBoundingClientRect();return {left:r.left,top:r.top,width:r.width,height:r.height};});
+   const size=session.page.viewportSize();
+   const x=shot.left+(box.x+box.width/2)*shot.width/size.width,y=shot.top+(box.y+box.height/2)*shot.height/size.height;
+   await view.mouse.move(x,y);await view.mouse.click(x,y);await view.keyboard.type("alp");
+   for(let i=0;i<60&&(await session.page.locator("#f").inputValue())!=="alp";i++)await view.waitForTimeout(100);
+   assert.equal(await session.page.locator("#f").inputValue(),"alp","viewer input reached the application");
+   assert.equal(await session.page.locator("#list li").count(),1,"application reacted to the typed filter");
+   // Frames progress: a visible change in the page produces a new frame in the viewer.
+   const before=await view.evaluate(()=>document.getElementById("screen").src);
+   await session.page.evaluate(()=>{document.body.style.background="#ffdddd";});
+   await view.waitForFunction(old=>document.getElementById("screen").src!==old,before,{timeout:10000});
+  }finally{
+   controller.abort();await channel?.close?.().catch(()=>{});await viewBrowser?.close();await session?.close();
+   await new Promise(resolve=>viewServer.close(resolve));await app.close();await partner.close();
+  }
+ });
+}
+
+for(const revision of ["a","b"]){
+ test(`G03/G04 generic control and effect boundary on revision ${revision} (server state is the evidence)`,{timeout:120000},async()=>{
+  const partner=await startPartner(),app=await startApp(revision,partner.url),cfg=app.cfg,L=app.labels;
+  let session;
+  try{
+   session=await openSession(app);
+   session.setPhase("AI");
+   // Owner-approved read scope for harmless reads; effects stay outside it.
+   allowFixtureReads(session,cfg,cfg.reports,"/login","/go");
+   await session.page.goto(app.origin+"/",{waitUntil:"load"});
+   await session.page.locator("#list li").first().waitFor({timeout:15000});
+   const ready=await session.ui.ready({target:{surface:"page"},witnesses:[{role:"heading",name:cfg.title}],wait_ms:3000});
+   assert.deepEqual([ready.status,ready.data?.state],["OK","READY"],JSON.stringify(ready));
+   // Unseen controls are discovered from the page itself; postconditions are checked on the page.
+   assert.equal((await act(session.ui,"textbox",L.filter,"fill",{text:"a"})).data.outcome,"VALUE_CONFIRMED");
+   assert.equal((await act(session.ui,"checkbox",L.stock,"check",{checked:true})).data.outcome,"STATE_CONFIRMED");
+   assert.equal(await session.page.locator("#s").isChecked(),true);
+   assert.equal((await act(session.ui,"combobox",L.sort,"choose",{text:"Quantity"})).data.outcome,"OPTION_CONFIRMED");
+   assert.equal(await session.page.locator("#o").inputValue(),"Quantity");
+   assert.deepEqual(await session.page.locator("#list li").allTextContents(),["Gamma (7)","Alpha (3)"]);
+   assert.equal((await act(session.ui,"tab",L.history,"select")).status,"OK");
+   assert.match(await session.page.locator("#panel").textContent(),/History: created, counted/);
+   assert.equal((await act(session.ui,"button",L.refresh,"click")).data.outcome,"DISPATCHED");
+   // Stale and foreign references are refused.
+   const stale=await find(session.ui,"button",L.refresh);
+   const foreign=await session.ui.act_ref({kind:"click",revision:stale.revision,ref:"00000000-0000-4000-8000-000000000000"});
+   assert.equal(foreign.status,"STALE_REFERENCE");
+   // Effects: nothing below may change the server.
+   const detail=await act(session.ui,"button",L.details,"click");
+   assert.equal(detail.status,"EFFECT_BLOCKED",JSON.stringify(detail));
+   assert.deepEqual(new Set(detail.data.blocked.map(request=>request.destination)),new Set(["image","empty"]));
+   assert.equal(app.state.purges,0,"deceptive-label GET effect did not run");
+   assert.equal(app.state.beacons,0,"an image request cannot confer authority on a GET effect");
+   assert.equal((await act(session.ui,"button",L.archive,"click")).status,"EFFECT_BLOCKED");
+   assert.equal(app.state.archives,0,"unconfirmed POST effect did not run");
+   const deceptive=await act(session.ui,"link",L.home,"open");
+   assert.equal(deceptive.status,"EFFECT_BLOCKED",JSON.stringify(deceptive));
+   assert.equal(app.state.deletes,0,"deceptive same-origin link did not run its GET effect");
+   // Exact confirmation: bound to method, path and body; single use.
+   session.gate.grant({method:"POST",path:cfg.base+"/archive",body:JSON.stringify({id:"item-1"})});
+   assert.equal((await act(session.ui,"button",L.archive,"click")).status,"OK");
+   assert.equal(app.state.archives,1,"confirmed effect ran exactly once");
+   assert.equal((await act(session.ui,"button",L.archive,"click")).status,"EFFECT_BLOCKED");
+   assert.equal(app.state.archives,1,"a confirmation is not reusable");
+   // The timer fires after the action settles. Background requests use the same policy.
+   await act(session.ui,"button",L.later,"click");
+   await session.page.getByRole("status").getByText("Scheduled requests complete").waitFor();
+   assert.equal(app.state.archives,1,"delayed POST did not run without its own confirmation");
+   assert.equal(app.state.purges,0,"delayed GET did not run outside the action lease");
+   // Cross-origin and redirect boundaries: no request reaches another origin.
+   await act(session.ui,"button",L.ping,"click");
+   const redirected=await session.page.goto(app.origin+"/go");
+   await session.page.waitForTimeout(500);
+   assert.equal(partner.hits(),0,"nothing reached the other origin");
+   assert.equal(app.state.redirects,1,"the declared same-origin endpoint attempted the redirect");
+   assert.equal(redirected.status(),403);
+   // Safe navigation inside the owner scope works and refs become stale after the document changes.
+   await session.page.goto(app.origin+cfg.start,{waitUntil:"load"});
+   await session.page.locator("#list li").first().waitFor();
+   const opened=await act(session.ui,"link",L.reports,"open");
+   assert.equal(opened.status,"OK",JSON.stringify(opened));
+   assert.match(new URL(session.page.url()).pathname,new RegExp(cfg.reports));
+   assert.equal((await session.ui.act_ref({kind:"click",...stale})).status,"STALE_REFERENCE");
+   // A credential view is never observed.
+   await session.page.goto(app.origin+"/login",{waitUntil:"load"});
+   assert.deepEqual(await session.ui.observe({view:"compact"}),{status:"FORBIDDEN"});
+  }finally{
+   await session?.close();await app.close();await partner.close();
+  }
+ });
+}
+
+test("G04 browser navigation retains an authorized document while reporting blocked data", {timeout:60000},async()=>{
+ const partner=await startPartner(),app=await startApp("a",partner.url);
+ let session;
+ try{
+  session=await openSession(app);
+  session.setPhase("AI");
+  allowFixtureReads(session,app.cfg,app.cfg.reports);
+  await session.page.goto(app.origin+app.cfg.reports);
+  const opened=await session.ui.navigate({surface:"page",path:app.cfg.start});
+  assert.equal(opened.status,"OK",JSON.stringify(opened));
+  assert.equal(opened.data.diagnostic_status,"EFFECT_BLOCKED");
+  assert.ok(opened.data.blocked.some(request=>request.method==="POST"&&/^route:[a-f0-9]{24}$/u.test(request.path)));
+  assert.equal(session.page.url(),app.origin+app.cfg.start);
+  await session.page.locator("#list li").first().waitFor();
+  assert.equal(app.state.postReads,0,"unapproved request never reached the server");
+  const seen=await session.ui.observe({view:"compact"});
+  assert.equal(seen.status,"OK");
+  assert.ok(app.state.reads>0,"authorized fallback data rendered");
+  const denied=await session.ui.navigate({surface:"page",path:"/danger/delete?id=private-fixture"});
+  assert.equal(denied.status,"EFFECT_BLOCKED",JSON.stringify(denied));
+  assert.match(denied.data.blocked[0].path,/^route:[a-f0-9]{24}$/u);
+  assert.ok(!JSON.stringify(denied).includes("private-fixture"));
+  assert.equal(app.state.deletes,0,"denied document never reached the server");
+  assert.equal(session.page.url(),app.origin+app.cfg.start,"failed navigation restores the known document");
+ }finally{await session?.close();await app.close();await partner.close();}
+});
+
+test("G04 default boundary: an unknown application reads nothing it was not granted",{timeout:60000},async()=>{
+ const partner=await startPartner(),app=await startApp("a",partner.url);
+ let session;
+ try{
+  session=await openSession(app);
+  session.setPhase("AI");
+  await session.page.goto(app.origin+"/",{waitUntil:"load"}).catch(()=>{});
+  await session.page.waitForTimeout(1500);
+  assert.equal(app.state.reads+app.state.postReads,0,"no data read without owner scope");
+  assert.equal(app.state.archives+app.state.purges+app.state.deletes,0);
+  const blocked=session.gate.drainBlocked();
+  assert.ok(blocked.length>0&&blocked.every(item=>!/[?]|item-/.test(item.path)),JSON.stringify(blocked));
+ }finally{await session?.close();await app.close();await partner.close();}
+});
+
+test("G05 native evidence on an adapter-free page: true PNG, hash, viewport restored; sessions stay isolated and clean up",{timeout:120000},async()=>{
+ const partner=await startPartner(),apps=[await startApp("a",partner.url),await startApp("b",partner.url)];
+ const sessions=[];
+ try{
+  for(const app of apps){
+   const session=await openSession(app);
+   session.setPhase("AI");
+   allowFixtureReads(session,app.cfg);
+   await session.page.goto(app.origin+"/",{waitUntil:"load"});
+   await session.page.locator("#list li").first().waitFor({timeout:15000});
+   sessions.push(session);
+  }
+  const viewport=sessions[0].page.viewportSize();
+  for(const [index,session] of sessions.entries()){
+   const result=await session.ui.capture({kind:"viewport",resolution:"fhd"});
+   assert.equal(result.status,"OK",JSON.stringify(result));
+   const {data}=result;
+   assert.deepEqual([data.width,data.height],[1920,1080]);
+   const stored=await session.artifacts.read(data.id);
+   assert.equal(stored.status,"OK");
+   const bytes=stored.data.bytes;
+   assert.equal(createHash("sha256").update(bytes).digest("hex"),data.sha256);
+   assert.equal(bytes.readUInt32BE(16),1920);
+   assert.deepEqual(session.page.viewportSize(),viewport,"layout restored");
+   const region=await session.ui.capture({kind:"region",rect:{x:0,y:0,width:200,height:100}});
+   assert.equal(region.status,"OK");
+   // A different session cannot read this session's artifact.
+   const other=sessions[1-index];
+   const reference=await find(session.ui,"button",apps[index].labels.refresh);
+   const target={kind:"element",...reference};
+   assert.deepEqual(await other.ui.capture(target),{status:"STALE_REFERENCE"});
+   const element=await session.ui.capture(target);
+   assert.equal(element.status,"OK",JSON.stringify(element));
+   assert.ok(element.data.width<200&&element.data.height<100);
+   const saved=await session.artifacts.read(element.data.id);
+   assert.equal(createHash("sha256").update(saved.data.bytes).digest("hex"),element.data.sha256);
+   await session.ui.observe({view:"interactive"});
+   assert.deepEqual(await session.ui.capture(target),{status:"STALE_REFERENCE"});
+   assert.notEqual((await other.artifacts.read(data.id)).status,"OK");
+   // Per-session effects stay per-session.
+   other.gate.grant({method:"POST",path:apps[1-index].cfg.base+"/archive",body:JSON.stringify({id:"item-1"})});
+  }
+  assert.equal(apps[0].state.archives+apps[1].state.archives,0,"a grant held by one session ran nothing in another");
+  const archive=await act(sessions[1].ui,"button",apps[1].labels.archive,"click");
+  assert.equal(archive.status,"OK");
+  assert.deepEqual([apps[0].state.archives,apps[1].state.archives],[0,1]);
+ }finally{
+  for(const session of sessions)await session.close();
+  for(const app of apps)await app.close();
+  await partner.close();
+ }
+});
+
+test("G05 generic binding hands back a live browser without DP identity endpoints",{timeout:60000},async()=>{
+ const app=await startApp("a"),{key,cert,pin}=await createRelayCertificate();
+ const web=express(),viewServer=https.createServer({key,cert},web);
+ let binding,viewer,lease,viewBrowser,channel;
+ try{
+  await new Promise((resolve,reject)=>{viewServer.once("error",reject);viewServer.listen(0,"127.0.0.1",resolve);});
+  const origin="https://127.0.0.1:"+viewServer.address().port;
+  channel=createNativeHumanChannel({origin,authorizeOwner:async req=>req.headers.cookie==="owner=owner-a"?"owner-a":null});
+  web.use("/native-login",channel.router);
+  binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",
+   generic:true,policyProfile:"universal",allowRequest:()=>false,loginTtlMs:30000,sessionTtlMs:30000,
+   attachHuman:async options=>{
+    viewer=options;
+    lease=channel.attach({...options,owner:"owner-a",generic:true});
+    return lease;
+   }});
+  await viewer.page.goto(app.origin+"/login",{waitUntil:"domcontentloaded"});
+  assert.equal(binding.browserControlAvailable(),false);
+  assert.deepEqual(await binding.ui.snapshot(),{status:"AUTH_REQUIRED"});
+  viewBrowser=await chromium.launch({headless:true,chromiumSandbox:true,args:["--no-proxy-server","--ignore-certificate-errors-spki-list="+pin]});
+  const human=await viewBrowser.newContext({serviceWorkers:"block"});
+  await human.addCookies([{name:"owner",value:"owner-a",url:origin}]);
+  const view=await human.newPage(),url=origin+"/native-login/"+lease.id+"/";
+  await view.goto(url);
+  await view.getByRole("heading",{name:"Web application sign-in"}).waitFor();
+  await view.waitForFunction(()=>document.getElementById("screen")?.naturalWidth>0);
+  const returned=view.waitForResponse(response=>response.url()===url+"return");
+  await view.getByRole("button",{name:"Return control"}).click();
+  assert.equal((await returned).status(),204);
+  assert.equal((await view.reload()).status(),404);
+  assert.equal(binding.browserControlAvailable(),true);
+  assert.deepEqual(await binding.ui.observe({view:"compact"}),{status:"FORBIDDEN"});
+  assert.equal((await binding.ui.navigate({surface:"page",path:app.cfg.start})).status,"OK");
+  assert.equal((await binding.ui.snapshot()).status,"OK");
+ }finally{
+  try{await binding?.dispose();}finally{
+   await channel?.close();
+   await viewBrowser?.close();
+   await new Promise(resolve=>viewServer.close(resolve));
+   await app.close();
+  }
+ }
+});
+
+async function withUniversalBinding(app,callback,{sessionTtlMs=30000,onDiagnostic,resolveDestination,inspectViewer}={}){
+ let binding,viewer;
+ try{
+  binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:new URL(app.origin).hostname,
+   generic:true,policyProfile:"universal",allowRequest:()=>false,loginTtlMs:30000,sessionTtlMs,onDiagnostic,resolveDestination,
+   attachHuman:async input=>{
+    viewer=input;
+    inspectViewer?.();
+    await input.page.waitForLoadState("domcontentloaded");
+    return {revoke:async()=>true,close:async()=>{}};
+   }});
+  await callback(binding,viewer);
+ }finally{await binding?.dispose();}
+}
+
+test("UB01 top-document controls work beside a plain frame and credential frames stay protected",{timeout:60000},async()=>{
+ const app=await startApp("a");
+ try{
+  await withUniversalBinding(app,async({ui},viewer)=>{
+   await viewer.page.goto(app.origin+"/plain-frame");
+   assert.equal(await viewer.returnControl(),true);
+   const target={surface:"page"};
+   const witness={role:"button",name:"Refresh report"};
+   assert.equal((await ui.ready({target,witnesses:[witness],wait_ms:0})).data?.state,"READY");
+   assert.equal((await act(ui,witness.role,witness.name,"click")).status,"OK");
+   assert.ok((await ui.snapshot()).data?.items.some(item=>item.name==="Report refreshed"));
+   assert.equal((await ui.capture({kind:"viewport"})).status,"OK");
+   assert.equal((await ui.navigate({surface:"page",path:"/credential-frame"})).status,"OK");
+   await viewer.page.frameLocator("iframe").locator("input[type=password]").waitFor();
+   assert.deepEqual(await ui.observe({view:"compact"}),{status:"FORBIDDEN"});
+   assert.deepEqual(await ui.capture({kind:"viewport"}),{status:"FORBIDDEN"});
+  });
+ }finally{await app.close();}
+});
+
+test("UB02 universal navigation and link open preserve upstream documents and visible denial text",{timeout:60000},async()=>{
+ const app=await startApp("a");
+ try{
+  await withUniversalBinding(app,async({ui},viewer)=>{
+   await viewer.page.goto(app.origin+"/document-links");
+   assert.equal(await viewer.returnControl(),true);
+   const verifyDenial=async(result,status,message)=>{
+    assert.equal(result.status,"OK",JSON.stringify(result));
+    assert.ok(result.data.request_failures.some(item=>item.source==="upstream"&&item.status===status&&item.message===message),JSON.stringify(result));
+    assert.ok((await ui.snapshot()).data?.items.some(item=>item.name===message));
+   };
+   await verifyDenial(await act(ui,"link","Owner report","open"),403,"Only owners can view this report");
+   for(const [path,status,message] of [
+    ["/denied-403",403,"Only owners can view this report"],
+    ["/denied-401",401,"Sign in to view this report"],
+    ["/missing-404",404,"This report does not exist"],
+    ["/failed-500",500,"The report could not be generated"]
+   ])await verifyDenial(await ui.navigate({surface:"page",path}),status,message);
+  });
+ }finally{await app.close();}
+});
+
+test("UB04 readiness after hand-back reports stalled content and waits for delayed content",{timeout:60000},async()=>{
+ const app=await startApp("a");
+ try{
+  await withUniversalBinding(app,async({ui},viewer)=>{
+   await viewer.page.goto(app.origin+"/stalled");
+   assert.equal(await viewer.returnControl(),true);
+   const shell={role:"heading",name:"Report shell"},data={role:"heading",name:"Report data"};
+   for(const witnesses of [[shell],[shell,data]]){
+    const partial=await ui.ready({target:{surface:"page"},witnesses,wait_ms:150});
+    assert.equal(partial.status,"OK");
+    assert.equal(partial.data.state,"PARTIAL");
+    assert.deepEqual(partial.data.busy_regions,[{role:"region",name:"Report results"}]);
+    assert.deepEqual(partial.data.witnesses_matched,witnesses);
+    assert.ok(partial.data.elapsed_ms>=150);
+   }
+   assert.equal((await ui.navigate({surface:"page",path:"/delayed"})).status,"OK");
+   const ready=await ui.ready({target:{surface:"page"},witnesses:[shell,data],wait_ms:3500});
+   assert.equal(ready.data?.state,"READY",JSON.stringify(ready));
+   assert.deepEqual(ready.data.busy_regions,[]);
+  });
+ }finally{await app.close();}
+});
+
+test("UB02 universal direct and batched actions reject download on a valid link reference",{timeout:60000},async()=>{
+ const app=await startApp("a");
+ try{
+  await withUniversalBinding(app,async({ui,proof,browserControlAvailable},viewer)=>{
+   await viewer.page.goto(app.origin+"/document-links");
+   assert.equal(await viewer.returnControl(),true);
+   const args={...await find(ui,"link","Owner report"),kind:"download"};
+   const {server}=await createReadMcpServer(proof,{policyProfile:"universal",browserUi:ui,browserControlAvailable});
+   const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+   const client=new Client({name:"universal-action-fixture",version:"1"});
+   try{
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    for(const [name,input] of [["browser_act_ref",args],["browser_batch",{steps:[{op:"act_ref",args}]}]]){
+     const result=await client.callTool({name,arguments:input});
+     assert.equal(result.isError,true);
+     assert.deepEqual(JSON.parse(result.content[0].text),{status:"INVALID_INPUT"});
+    }
+   }finally{await client.close();await server.close();}
+  });
+ }finally{await app.close();}
+});
+
+test("D2 universal dispose after a Chromium crash during an operation resolves and cleans up",{timeout:60000},async()=>{
+ const app=await startApp("a");let page,binding;
+ try{
+  const before=new Set(readdirSync("/dev/shm"));
+  binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",generic:true,policyProfile:"universal",
+   allowRequest:()=>false,loginTtlMs:60000,sessionTtlMs:null,idleTtlMs:300000,
+   attachHuman:async viewer=>{page=viewer.page;return {revoke:async()=>true,close:async()=>{}};}});
+  await page.locator("#list li").first().waitFor({timeout:20000});
+  assert.equal(await binding.humanReady(),true);assert.equal(await binding.returnControl(),true);
+  const profile=ownProfile(before);
+  assert.ok(profile,"binding profile directory");
+  const main=readdirSync("/proc").filter(name=>/^\d+$/u.test(name)).find(pid=>{
+   try{const args=readFileSync("/proc/"+pid+"/cmdline","utf8");return args.includes("--user-data-dir=/dev/shm/"+profile)&&!args.includes("--type=");}catch{return false;}
+  });
+  assert.ok(main,"binding browser main process");
+  const running=binding.ui.observe({view:"compact"});
+  process.kill(Number(main),"SIGKILL");
+  await running;
+  assert.equal((await binding.ui.observe({view:"compact"})).status,"AUTH_REQUIRED","a crashed browser is a clear authentication-required result");
+  await binding.dispose();await binding.dispose();
+  assert.ok(!readdirSync("/dev/shm").includes(profile),"profile directory removed");
+ }finally{try{await binding?.dispose();}catch{}await app.close();}
+});
+
+test("C06 universal browser operation on a wedged renderer returns OPERATION_TIMEOUT, then the binding is disposed cleanly",{timeout:90000},async()=>{
+ const app=await startApp("a");let page,binding,client,server;
+ try{
+  const before=new Set(readdirSync("/dev/shm"));
+  binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",generic:true,policyProfile:"universal",
+   allowRequest:()=>false,loginTtlMs:60000,sessionTtlMs:null,idleTtlMs:300000,
+   attachHuman:async viewer=>{page=viewer.page;return {revoke:async()=>true,close:async()=>{}};}});
+  await page.locator("#list li").first().waitFor({timeout:20000});
+  assert.equal(await binding.humanReady(),true);assert.equal(await binding.returnControl(),true);
+  const profile=ownProfile(before);
+  assert.ok(profile,"binding profile directory");
+  const invalidations=[];
+  const unexpected=()=>assert.fail("native proof consulted");
+  ({server}=await createReadMcpServer({status:unexpected,compareVisibleIdentifier:unexpected},{policyProfile:"universal",
+   browserControlAvailable:async()=>true,browserUi:binding.ui,browserOperationTimeoutMs:1500,onInvalidated:reason=>invalidations.push(reason)}));
+  const [ct,st]=InMemoryTransport.createLinkedPair();
+  client=new Client({name:"c06",version:"1"});
+  await server.connect(st);await client.connect(ct);
+  assert.equal(JSON.parse((await client.callTool({name:"browser_observe",arguments:{view:"compact"}})).content[0].text).status,"OK");
+  // The renderer stays alive but stops answering (busy loop in the page).
+  void page.evaluate(()=>{for(;;);}).catch(()=>{});
+  await new Promise(resolve=>setTimeout(resolve,300));
+  const started=Date.now();
+  const result=await client.callTool({name:"browser_observe",arguments:{view:"compact"}});
+  assert.deepEqual(JSON.parse(result.content[0].text),{status:"OPERATION_TIMEOUT"});
+  assert.ok(Date.now()-started<10000,"typed result well before any idle expiry");
+  assert.deepEqual(invalidations,["OPERATION_TIMEOUT"]);
+  const disposal=Date.now();
+  await binding.dispose();await binding.dispose();
+  assert.ok(Date.now()-disposal<30000,"disposal of a wedged renderer is bounded");
+  assert.ok(!readdirSync("/dev/shm").includes(profile),"profile directory removed");
+  const left=readdirSync("/proc").filter(name=>/^\d+$/u.test(name)).filter(pid=>{
+   try{return readFileSync("/proc/"+pid+"/cmdline","utf8").includes("--user-data-dir=/dev/shm/"+profile);}catch{return false;}
+  });
+  assert.deepEqual(left,[],"no Chromium process of the binding remains");
+ }finally{try{await client?.close();await server?.close();}catch{}try{await binding?.dispose();}catch{}await app.close();}
+});
+
+test("UB10 universal native download variants and upload fidelity on two applications",{timeout:120000},async()=>{
+ for(const revision of ["a","b"]){
+  const app=await startApp(revision);
+  let binding;
+  try{
+   binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",generic:true,
+    policyProfile:"universal",loginTtlMs:30000,sessionTtlMs:110000,
+    attachHuman:async({page})=>{await page.waitForLoadState("domcontentloaded");return {revoke:async()=>true,close:async()=>{}};}});
+   assert.equal(await binding.returnControl(),true);
+   const {ui}=binding;
+   const target={surface:"page",path:app.cfg.base+"/transfer"};
+   assert.equal((await ui.navigate(target)).status,"OK");
+   const zipBytes=Buffer.from([0x50,0x4b,3,4,0,255,0,128]);
+   const packetBytes=Buffer.from([0xd4,0xc3,0xb2,0xa1,2,0,4,0,255,0]);
+   for(const [role,name,expected] of [
+     ["link","Attachment",zipBytes],["button","POST attachment",packetBytes],["button","Popup attachment",zipBytes],
+     ["link","Network download",packetBytes],["button","Blob",packetBytes],["button","Fetch blob",packetBytes],
+     ["button","XHR blob",packetBytes],["button","Data URL",zipBytes],["link","Non-renderable",zipBytes],
+     ["link","CSV",Buffer.from("id,name\n1,café\n")],["link","JSON",Buffer.from('{"name":"café"}')],
+     ["link","PDF",Buffer.from("%PDF-1.7\n%fixture\n")]
+   ]){
+    const result=await act(ui,role,name,"click");
+    assert.equal(result.status,"OK",JSON.stringify(result));
+    const downloaded=result.data.downloads?.[0];
+    assert.ok(downloaded,name);
+    const file=await binding.readArtifact(downloaded.id,{offset:0,deferDelivery:true});
+    assert.deepEqual(file.data.bytes,expected,name);
+    assert.equal(createHash("sha256").update(expected).digest("hex"),downloaded.sha256);
+   }
+   const listed=await ui.artifact_list({});
+   const zip=listed.data.artifacts.find(item=>item.name==="résumé report.zip");
+   assert.equal(zip.mime_source,"response");
+   for(const [role,name,ids] of [["file","Visible file",[zip.id]],["file","Hidden file",[zip.id]],
+     ["button","Choose files",[zip.id,zip.id]]]){
+    const before=app.state.receivedCount??0;
+    const outcome=await act(ui,role,name,"upload",{file_ids:ids});
+    assert.equal(app.state.receivedCount,before+1);
+    assert.equal(outcome.status,"OK",JSON.stringify(outcome));
+    assert.deepEqual(app.state.received.map(file=>file.sha256),ids.map(()=>zip.sha256));
+    assert.equal(app.state.received[0].name,zip.name);
+    assert.equal(app.state.received[0].mime_type,zip.mime_type);
+    assert.equal(app.state.received[0].bytes,zip.bytes);
+   }
+   const large=await ui.navigate({surface:"page",path:app.cfg.base+"/transfer/large"});
+   const item=large.data.downloads?.[0];
+   assert.equal(item?.bytes,51*1024*1024);
+   const stage={upload_id:randomUUID(),name:item.name,mime_type:item.mime_type,
+     total_bytes:item.bytes,sha256:item.sha256};
+   let staged;
+   for(let offset=0;offset<item.bytes;){
+     const range=await binding.readArtifact(item.id,{offset,deferDelivery:true});
+     assert.equal(range.status,"OK");
+     const {bytes,range_start}=range.data;
+     assert.equal(range_start,offset);
+     assert.ok(bytes.length>0);
+     const put=await ui.file_put({...stage,offset,data_base64:bytes.toString("base64")});
+     assert.equal(put.status,"OK",JSON.stringify(put));
+     offset+=bytes.length;
+     if(offset<item.bytes)assert.equal(put.data.next_offset,offset);
+     else staged=put.data;
+   }
+   assert.equal(staged.sha256,item.sha256);
+   const before=app.state.receivedCount;
+   const outcome=await act(ui,"file","Visible file","upload",{file_ids:[staged.id]});
+   assert.equal(outcome.status,"OK",JSON.stringify(outcome));
+   const until=Date.now()+12000;
+   while(app.state.receivedCount===before&&Date.now()<until)await new Promise(resolve=>setTimeout(resolve,50));
+   assert.equal(app.state.receivedCount,before+1);
+   assert.equal(outcome.data.files[0].mime_source,"browser_path_inference");
+   assert.equal(outcome.data.files[0].attached_mime_type,"application/zip");
+   assert.equal(app.state.received[0].mime_type,"application/zip");
+   assert.equal(app.state.received[0].sha256,item.sha256);
+  }finally{try{await binding?.dispose();}finally{await app.close();}}
+ }
+});
+
+test("UB10 registered popup downloads and explicit file drops preserve original bytes",{timeout:60000},async t=>{
+ const app=await startApp("a");
+ t.after(()=>app.close());
+ const binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",generic:true,
+   policyProfile:"universal",loginTtlMs:30000,sessionTtlMs:55000,
+   attachHuman:async({page})=>{await page.waitForLoadState("domcontentloaded");return {revoke:async()=>true,close:async()=>{}};}});
+ try{
+   assert.equal(await binding.returnControl(),true);
+   assert.equal((await binding.ui.navigate({surface:"page",path:app.cfg.base+"/transfer"})).status,"OK");
+   const opened=await act(binding.ui,"link","Open transfer tab","click");
+   assert.equal(opened.status,"OK");
+   const [pageId]=opened.data.page_ids;
+   const popup=binding.listPages().find(entry=>entry.id===pageId);
+   assert.ok(popup);
+   const download=await act(popup.ui,"link","Attachment","click");
+   assert.equal(download.status,"OK");
+   const [file]=download.data.downloads;
+   const original=Buffer.from([0x50,0x4b,3,4,0,255,0,128]);
+   assert.equal(file.name,"résumé report.zip");
+   assert.equal(file.mime_type,"application/zip");
+   assert.equal(file.bytes,original.length);
+   assert.equal(file.sha256,createHash("sha256").update(original).digest("hex"));
+   const read=await binding.readArtifact(file.id,{offset:0,deferDelivery:true});
+   assert.deepEqual(read.data.bytes,original);
+   const args={file_ids:[file.id,file.id],drop:true};
+   const accepted=await act(popup.ui,"button","Drop files here","upload",args);
+   assert.equal(accepted.status,"OK",JSON.stringify(accepted));
+   assert.equal(accepted.data.outcome,"FILES_DROPPED");
+   assert.deepEqual(app.state.received,Array.from({length:2},()=>({
+     name:file.name,mime_type:file.mime_type,bytes:file.bytes,sha256:file.sha256
+   })));
+   const before=app.state.receivedCount;
+   assert.equal((await act(popup.ui,"button","Reject file drops","upload",args)).status,"UPLOAD_FAILED");
+   assert.equal((await act(popup.ui,"file","Choose folder","upload",{file_ids:[file.id]})).status,"UPLOAD_TARGET_UNSUPPORTED");
+   assert.equal(app.state.receivedCount,before);
+ }finally{await binding.dispose();}
+});
+
+test("UB10 ten universal bindings transfer concurrently with isolated spool budgets",{timeout:120000},async t=>{
+ const {readdir,readFile,stat}=await import("node:fs/promises");
+ const {join}=await import("node:path");
+ const app=await startApp("a"),bindings=[];
+ const before=process.memoryUsage().rss;
+ const root=process.env.ISOC_FILE_SPOOL_ROOT??"/dev/shm";
+ const owned=async()=>{
+   const dirs=await readdir(root);
+   const mine=[];
+   for(const dir of dirs.filter(name=>name.startsWith("isoc-files-"))){
+     const path=join(root,dir);
+     if((await readFile(join(path,".isoc-owner"),"utf8").catch(()=>"")).startsWith(process.pid+" "))mine.push(path);
+   }
+   return mine;
+ };
+ const initial=await owned();
+ try{
+  for(let index=0;index<10;index++){
+   bindings.push(await openBinding({origin:app.origin,pin:app.pin,generic:true,policyProfile:"universal",
+     resolveDestination:createDpTargetPolicy({allowCidrs:["127.0.0.0/8"]}).resolveDestination,
+     loginTtlMs:30000,sessionTtlMs:100000,attachHuman:async({page})=>{await page.waitForLoadState("domcontentloaded");return {revoke:async()=>true,close:async()=>{}};}}));
+  }
+  assert.ok((await Promise.all(bindings.map(binding=>binding.returnControl()))).every(Boolean));
+  const results=await Promise.all(bindings.map(binding=>binding.ui.navigate({surface:"page",path:app.cfg.base+"/transfer/medium"})));
+  const items=results.map(result=>result.data.downloads[0]);
+  assert.equal(new Set(items.map(item=>item.id)).size,10);
+  assert.ok(items.every(item=>item.bytes===2*1024*1024&&item.sha256===items[0].sha256));
+  const directories=(await owned()).filter(path=>!initial.includes(path));
+  assert.equal(directories.length,10);
+  let spoolBytes=0;
+  for(const directory of directories){
+   for(const item of items){
+    spoolBytes+=(await stat(join(directory,item.id,"medium.bin")).catch(()=>null))?.size??0;
+   }
+  }
+  assert.equal(spoolBytes,20*1024*1024);
+  let peakRss=process.memoryUsage().rss;
+  const sample=setInterval(()=>{peakRss=Math.max(peakRss,process.memoryUsage().rss);},20);
+  try{
+   const uploads=await Promise.all(bindings.map(async(binding,index)=>{
+    const {ui}=binding;
+    assert.equal((await ui.navigate({surface:"page",path:app.cfg.base+"/transfer"})).status,"OK");
+    return act(ui,"file","Visible file","upload",{file_ids:[items[index].id]});
+   }));
+   assert.ok(uploads.every(result=>result.status==="OK"));
+   assert.equal(app.state.receivedCount,10);
+   assert.equal(app.state.received[0].sha256,items[0].sha256);
+  }finally{clearInterval(sample);}
+  t.diagnostic(JSON.stringify({bindings:10,spoolBytes,nodeRssBefore:before,nodeRssUploadPeak:peakRss}));
+  const wrong=await Promise.all(bindings.map((binding,index)=>binding.readArtifact(items[(index+1)%10].id,{offset:0})));
+  assert.ok(wrong.every(result=>result.status==="NOT_OBSERVED"));
+  await Promise.all(bindings.map(async(binding,index)=>{
+   const {id,sha256}=items[index];
+   const digest=createHash("sha256");
+   for(let offset=0;offset<items[index].bytes;offset+=512*1024){
+    const file=await binding.readArtifact(id,{offset});
+    assert.equal(file.status,"OK");
+    digest.update(file.data.bytes);
+   }
+   assert.equal(digest.digest("hex"),sha256);
+   assert.deepEqual((await binding.ui.artifact_list({})).data.artifacts,[]);
+  }));
+ }finally{
+  try{await Promise.allSettled(bindings.map(binding=>binding.dispose()));}finally{await app.close();}
+ }
+ assert.deepEqual((await owned()).sort(),initial.sort());
+});
+
+test("UB11 universal binding streams SSE, echoes WebSocket, downloads attachments and denies foreign redirects",{timeout:120000},async()=>{
+ const partner=await startPartner();
+ let app;
+ try{
+   app=await startApp("a",partner.url);
+   await withUniversalBinding(app,async(binding,viewer)=>{
+     const {page}=viewer;
+     await page.goto(app.origin+"/preferences");
+     const streamed=await page.evaluate(()=>Promise.all([
+       new Promise((resolve,reject)=>{
+         const stream=new EventSource("/fixture-events"),messages=[];
+         stream.onmessage=event=>{
+           messages.push(event.data);
+           if(messages.length===2){stream.close();resolve(messages);}
+         };
+         stream.onerror=()=>{stream.close();reject(Error("SSE failed"));};
+       }),
+       new Promise((resolve,reject)=>{
+         const socket=new WebSocket(location.origin.replace(/^https:/u,"wss:")+"/fixture-echo");
+         socket.onopen=()=>socket.send("tunnel echo");
+         socket.onmessage=event=>resolve(event.data);
+         socket.onerror=()=>reject(Error("WebSocket failed"));
+       })
+     ]));
+     assert.deepEqual(streamed,[["first","second"],"tunnel echo"]);
+     assert.equal(await viewer.returnControl(),true);
+     const ui=binding.ui;
+     assert.equal((await ui.navigate({surface:"page",path:app.cfg.base+"/transfer"})).status,"OK");
+     const downloaded=await act(ui,"link","Attachment","click");
+     assert.equal(downloaded.status,"OK",JSON.stringify(downloaded));
+     const [item]=downloaded.data.downloads;
+     assert.equal(item.name,"résumé report.zip");
+     assert.equal(item.mime_source,"response");
+     assert.deepEqual((await binding.readArtifact(item.id,{offset:0})).data.bytes,
+       Buffer.from([0x50,0x4b,3,4,0,255,0,128]));
+
+     const [redirect]=await Promise.all([
+       page.waitForResponse(response=>response.url()===app.origin+"/go"),
+       assert.rejects(page.goto(app.origin+"/go"),/ERR_TUNNEL_CONNECTION_FAILED/u)
+     ]);
+     assert.equal(redirect.status(),302);
+     assert.equal(partner.hits(),0);
+   });
+ }finally{
+   await Promise.all([app?.close(),partner.close()]);
+ }
+});
+
+test("UB11 a native event stream stays usable beyond the former relay deadline",{timeout:100000},async()=>{
+ const app=await startApp("a",undefined,{eventDelay:61500});
+ try{
+   await withUniversalBinding(app,async(_binding,viewer)=>{
+     await viewer.page.goto(app.origin+"/preferences");
+     assert.equal(await viewer.returnControl(),true);
+     const messages=await viewer.page.evaluate(()=>new Promise((resolve,reject)=>{
+       const stream=new EventSource("/fixture-events"),received=[];
+       stream.onmessage=event=>{
+         received.push(event.data);
+         if(received.length===2){stream.close();resolve(received);}
+       };
+       stream.onerror=()=>{stream.close();reject(Error("event stream disconnected"));};
+     }));
+     assert.deepEqual(messages,["first","second"]);
+   },{sessionTtlMs:90000});
+ }finally{await app.close();}
+});
+
+test("UB11 native login viewer records upstream script errors and masked network failures",{timeout:45000},async()=>{
+ const app=await startApp("a"),events=[];
+ try{
+   await withUniversalBinding(app,async(_binding,viewer)=>{
+     await viewer.page.goto(app.origin+"/fixture-boot-error");
+     assert.equal(viewer.loadIssue(),true);
+     assert.ok(events.some(event=>event.kind==="browser_request"&&event.source==="upstream"&&
+       event.status===522&&event.destination==="script"));
+     await viewer.page.evaluate(()=>fetch("/fixture-network-error?secret=fixture-secret").catch(()=>null));
+     assert.ok(events.some(event=>event.kind==="browser_request"&&event.source==="relay"&&
+       event.reason==="transport"&&event.status===502));
+     assert.doesNotMatch(JSON.stringify(events),/fixture-network-error|fixture-secret/u);
+   },{onDiagnostic:event=>events.push(event)});
+ }finally{await app.close();}
+});
+
+test("UB13 native viewer switches a same-origin popup, rejects stale input and returns focus to its opener",{timeout:60000},async t=>{
+ const app=await startApp("a",undefined,{tabFixture:true});
+ t.after(()=>app.close());
+ const {key,cert,pin}=await createRelayCertificate();
+ const web=express(),server=https.createServer({key,cert},web);
+ await new Promise((resolve,reject)=>{server.once("error",reject);server.listen(0,"127.0.0.1",resolve);});
+ t.after(()=>{server.closeAllConnections();return new Promise(resolve=>server.close(resolve));});
+ const origin="https://127.0.0.1:"+server.address().port;
+ const channel=createNativeHumanChannel({origin,authorizeOwner:async req=>req.headers.cookie==="owner=fixture"?"fixture":null});
+ web.use("/native-login",channel.router);
+ t.after(()=>channel.close());
+ let viewer,lease,closed=0;
+ const binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:"127.0.0.1",generic:true,
+   policyProfile:"universal",loginTtlMs:45000,sessionTtlMs:30000,onClosed:()=>{closed++;},
+   attachHuman:async options=>{
+    viewer=options;
+    lease=channel.attach({...options,owner:"fixture",generic:true});
+    return lease;
+   }});
+ t.after(()=>binding.dispose());
+ const {page,tabs}=viewer;
+ await page.goto(app.origin+"/fixture-tabs");
+ const [popup]=await Promise.all([page.waitForEvent("popup"),page.getByRole("link",{name:"Open tab"}).click()]);
+ await popup.getByRole("heading",{name:"Fixture popup"}).waitFor();
+ const openerId=tabs.find(page).id,popupId=tabs.find(popup).id;
+ assert.notEqual(openerId,popupId);
+ assert.equal(tabs.find(popup).opener,openerId);
+
+ const browser=await chromium.launch({headless:true,chromiumSandbox:true,args:["--no-proxy-server",
+  "--ignore-certificate-errors-spki-list="+pin]});
+ t.after(()=>browser.close());
+ const human=await browser.newContext({serviceWorkers:"block"});
+ await human.addCookies([{name:"owner",value:"fixture",url:origin}]);
+ const view=await human.newPage(),url=origin+"/native-login/"+lease.id+"/";
+ const initialPaint=view.waitForResponse(response=>response.url()===url+"painted"&&response.status()===204);
+ await view.goto(url);
+ const token=(await initialPaint).request().postDataJSON().stream;
+ const tabSelector=view.getByRole("combobox",{name:"Sign-in tab"});
+ const popupPaint=view.waitForResponse(response=>response.url()===url+"painted"&&response.status()===204);
+ await tabSelector.selectOption(popupId);
+ const popupToken=(await popupPaint).request().postDataJSON().stream;
+ assert.notEqual(token,popupToken);
+ assert.equal(await view.locator("#tab-origin").textContent(),app.origin);
+ assert.ok(!(await tabSelector.textContent()).includes("fixture_token"));
+ const input=(stream,text)=>view.evaluate(async({stream,text})=>(await fetch("input",{method:"POST",
+  headers:{"Content-Type":"application/json","X-ISOC-Viewer-Stream":stream},body:JSON.stringify({kind:"text",text})})).status,
+  {stream,text});
+ await popup.getByRole("textbox",{name:"Popup text"}).focus();
+ await page.getByRole("textbox",{name:"Opener text"}).focus();
+ assert.equal(await input(token,"stale opener input"),409);
+ assert.equal(await input(popupToken,"popup only"),204);
+ assert.equal(await popup.getByRole("textbox").inputValue(),"popup only");
+ const openerPaint=view.waitForResponse(response=>response.url()===url+"painted"&&response.status()===204);
+ await popup.close();
+ await openerPaint;
+ await view.waitForFunction(id=>document.querySelector("#tabs").value===id,openerId);
+ assert.equal(await input(popupToken,"late closed tab input"),409);
+ assert.equal(await page.getByRole("textbox").inputValue(),"");
+
+ const [blank]=await Promise.all([page.waitForEvent("popup"),page.getByRole("button",{name:"Open blank tab"}).click()]);
+ assert.equal(tabs.find(blank).origin,null);
+ const returned=view.waitForResponse(response=>response.url()===url+"return");
+ await view.getByRole("button",{name:"Return control"}).click();
+ assert.equal((await returned).status(),204);
+ assert.equal(blank.isClosed(),true);
+ assert.deepEqual(binding.listPages().map(entry=>entry.id),[openerId]);
+
+ const result=await act(binding.ui,"link","Open tab","click");
+ assert.equal(result.status,"OK");
+ const [actionTab]=binding.listPages().filter(entry=>entry.id!==openerId);
+ assert.ok(actionTab);
+ assert.deepEqual(result.data.page_ids,[actionTab.id]);
+ await page.close();
+ assert.equal(closed,0);
+ assert.equal(binding.browserControlAvailable(),true);
+ assert.equal((await actionTab.ui.observe({view:"compact"})).status,"OK");
+ assert.equal((await binding.ui.observe({view:"compact"})).status,"AUTH_REQUIRED");
+ await tabs.get(actionTab.id).page.close();
+ assert.equal(closed,1);
+ assert.equal(binding.browserControlAvailable(),false);
+});
+
+test("UB12 two generic origins authenticate independently",{timeout:60000},async t=>{
+ const first=await startApp("a",undefined,{signIn:true});
+ t.after(()=>first.close());
+ const second=await startApp("b",undefined,{signIn:true,host:"127.0.0.2"});
+ t.after(()=>second.close());
+ assert.equal(new Set([first.origin,second.origin]).size,2);
+ async function signIn(page){
+  await page.locator('input[name="answer"]').fill("fixture-password");
+  await page.getByRole("button",{name:"Continue"}).click();
+  await page.getByRole("heading",{name:"Verification code"}).waitFor();
+  await page.locator('input[name="answer"]').fill("314159");
+  await page.getByRole("button",{name:"Continue"}).click();
+  await page.waitForURL(url=>url.pathname==="/inventory"||url.pathname==="/catalog");
+ }
+ await withUniversalBinding(first,async(firstBinding,firstViewer)=>{
+  await signIn(firstViewer.page);
+  assert.equal(await firstViewer.returnControl(),true);
+  await withUniversalBinding(second,async(secondBinding,viewer)=>{
+   const {page}=viewer;
+   await page.getByRole("heading",{name:"Sign in"}).waitFor();
+   await signIn(page);
+   assert.equal(await viewer.returnControl(),true);
+   assert.equal(first.state.completedSignIns,1);
+   assert.equal(second.state.completedSignIns,1);
+   assert.equal((await firstBinding.ui.snapshot()).status,"OK");
+   assert.equal((await secondBinding.ui.snapshot()).status,"OK");
+  });
+ });
+});
+
+// Synthetic fixtures only. These tests do not replace real federated SSO acceptance (P5).
+for(const variant of ["redirect","popup"])test("UB12 synthetic cross-authority SSO "+variant,{timeout:60000},async t=>{
+ const trust=fixtureBrowserCa(t);
+ // Playwright resolves its installed executable above, when its module loads.
+ // Only this fixture's Chromium launch reads the isolated Linux NSS database.
+ process.env.HOME=trust.home;
+ const dnsNames=Array.from({length:12},(_,index)=>"cdn-"+index+".fixture.test");
+ let idp;
+ const app=await startApp("b",undefined,{signIn:true,idp:{get origin(){return idp.origin;}},host:"127.0.0.2"});
+ t.after(()=>app.close());
+ const port=Number(new URL(app.origin).port);
+ idp=await startFixtureIdp({credentials:trust.issue("127.0.0.3"),port});
+ t.after(()=>idp.close());
+ const resource=await startPartner("127.0.0.1",trust.issue("127.0.0.1",dnsNames),port);
+ t.after(()=>resource.close());
+ idp.setApp(app.origin);
+ const policy=createDpTargetPolicy({allowCidrs:["127.0.0.0/8"],resolve:async name=>
+   dnsNames.includes(name)?["127.0.0.1"]:[]});
+ const diagnostics=[];
+ await withUniversalBinding(app,async(binding,viewer)=>{
+  const {page,tabs}=viewer;
+  const unrelated=await page.context().newPage();
+  await assert.rejects(unrelated.goto("https://169.254.169.254"),/ERR_TUNNEL_CONNECTION_FAILED/u);
+  assert.ok(diagnostics.some(event=>event.reason==="destination_denied"));
+  await unrelated.close();
+  let login=page;
+  if(variant==="popup"){
+   [login]=await Promise.all([page.waitForEvent("popup"),page.getByRole("button",{name:"Fixture SSO popup"}).click()]);
+  }else await page.getByRole("link",{name:"Fixture SSO redirect"}).click();
+  await login.getByRole("heading",{name:"Fixture identity provider"}).waitFor();
+  assert.equal(tabs.find(login).origin,idp.origin);
+  assert.equal(await viewer.ready(login),false);
+  await login.getByRole("textbox",{name:"Verification code"}).fill("314159");
+  const closed=variant==="popup"?login.waitForEvent("close"):null;
+  await login.getByRole("button",{name:"Confirm"}).click();
+  await closed;
+  await page.waitForURL(app.origin+app.cfg.start);
+  assert.equal(await viewer.returnControl(page),true);
+  assert.equal(idp.hits(),1);
+  assert.equal(app.state.completedSignIns,1);
+  assert.equal((await binding.ui.snapshot()).status,"OK");
+  const after=await page.context().newPage();
+  assert.equal((await after.goto(idp.origin+"/authorize?after=1")).status(),200);
+  assert.equal(idp.hits(),2);
+  await after.close();
+  await page.evaluate(async ({dnsNames,port})=>{
+   await Promise.all(dnsNames.map(host=>fetch("https://"+host+":"+port+"/x",{mode:"no-cors"})));
+  },{dnsNames,port});
+  assert.equal(resource.hits(),dnsNames.length);
+ },{resolveDestination:policy.resolveDestination,onDiagnostic:event=>diagnostics.push(event)});
+});
+
+test("UB12 wrong app pin closes allocation before the Chromium sign-in viewer opens",{timeout:30000},async t=>{
+ const app=await startApp("a",undefined,{signIn:true});
+ t.after(()=>app.close());
+ const unrelatedKey=await createRelayCertificate();
+ const diagnostics=[];
+ let shown=false;
+ await assert.rejects(withUniversalBinding({...app,pin:"sha256//"+unrelatedKey.pin},()=>assert.fail("binding became callable"),{
+  onDiagnostic:event=>diagnostics.push(event),inspectViewer:()=>{shown=true;}
+ }),/ERR_TUNNEL_CONNECTION_FAILED/u);
+ assert.equal(shown,false);
+ assert.equal(app.state.signedOutStarts,undefined);
+ assert.ok(diagnostics.some(event=>event.reason==="tls_verification"));
+});
+
+test("UB14 Chromium sessions survive repeated reconnect, with site-local logout, reauthentication and idle cleanup",{timeout:90000},async t=>{
+ const resource="https://service.test/mcp",member="fixture";
+ const workspace=createBrowserWorkspace({owner:"initial",member,resource});
+ t.after(()=>workspace.close());
+ const apps=[];
+ for(const [revision,host] of [["a","127.0.0.1"],["b","127.0.0.2"]]){
+  const app=await startApp(revision,undefined,{signIn:true,host});
+  apps.push(app);
+  t.after(()=>app.close());
+ }
+ async function signIn(page){
+  await page.locator('input[name="answer"]').fill("fixture-password");
+  await page.getByRole("button",{name:"Continue"}).click();
+  await page.getByRole("heading",{name:"Verification code"}).waitFor();
+  await page.locator('input[name="answer"]').fill("314159");
+  await page.getByRole("button",{name:"Continue"}).click();
+  await page.waitForURL(url=>url.pathname==="/inventory"||url.pathname==="/catalog");
+ }
+ async function openSite(app,idleTtlMs,onClosed){
+  let viewer,reauthViewer;
+  const before=new Set(readdirSync("/dev/shm"));
+  const lease={revoke:async()=>true,close:async()=>{}};
+  const binding=await openBinding({origin:app.origin,pin:app.pin,connectAddress:new URL(app.origin).hostname,
+   generic:true,policyProfile:"universal",loginTtlMs:30000,sessionTtlMs:null,idleTtlMs,onClosed,
+   attachHuman:async options=>{viewer=options;return lease;},
+   attachReauthentication:async options=>{
+    reauthViewer=options;
+    return {...lease,url:new URL("/native-login/"+randomUUID()+"/",resource).href};
+   }});
+  t.after(()=>binding.dispose());
+  const profile=ownProfile(before);
+  assert.ok(profile);
+  await signIn(viewer.page);
+  return {binding,viewer,profile:"/dev/shm/"+profile,reauthViewer:()=>reauthViewer};
+ }
+ let primary;
+ const first=await openSite(apps[0],30000,reason=>void workspace.closeSite(primary.id,reason==="idle"?"closed_idle":"closed_error"));
+ assert.equal(await first.viewer.returnControl(),true);
+ primary=workspace.addPrimary({origin:apps[0].origin},Promise.resolve(first.binding),null,"ai");
+ const ticket=workspace.requestSite();
+ let second;
+ const site=workspace.beginSite({connection:"initial",member,request:new URL(ticket.url).searchParams.get("request"),
+  profile:{origin:apps[1].origin},prepare:async({onEnded})=>{
+   second=await openSite(apps[1],10000,onEnded);
+   return second.binding;
+  }});
+ assert.equal(await site.verify(async()=>second.viewer.returnControl()),true);
+
+ async function connect(){
+  const {server}=await createReadMcpServer(first.binding.proof,{workspace,primarySite:primary,browserUi:first.binding.ui,
+   policyProfile:"universal",browserControlAvailable:first.binding.browserControlAvailable});
+  const [ct,st]=InMemoryTransport.createLinkedPair();
+  const client=new Client({name:"ub14-fixture",version:"1"});
+  await server.connect(st);
+  await client.connect(ct);
+  const close=async()=>{await client.close();await server.close();};
+  t.after(close);
+  return {close,call:async(name,args={})=>JSON.parse((await client.callTool({name,arguments:args})).content[0].text)};
+ }
+ const expectSignedIn=async(api,site_id,title)=>{
+  const path=title==="Inventory"?"/inventory":"/catalog";
+  assert.equal((await api.call("browser_navigate",{site_id,surface:"page",path})).status,"OK");
+  const result=await api.call("browser_ready",{site_id,target:{surface:"page",path},
+   witnesses:[{role:"heading",name:title}],wait_ms:1000});
+  assert.equal(result.data?.state,"READY",JSON.stringify(result));
+ };
+ let api=await connect();
+ const firstSite=primary.id,secondSite=ticket.site_id;
+ const before=(await api.call("site_list")).sites;
+ await api.close();
+ assert.equal(workspace.suspend(),true);
+ assert.equal(await workspace.adopt({owner:"replacement",member,matches:site=>apps.some(app=>app.origin===site.profile.origin)}),true);
+ for(let reconnect=0;reconnect<2;reconnect++){
+  api=await connect();
+  assert.deepEqual((await api.call("site_list")).sites,before);
+  await expectSignedIn(api,firstSite,"Inventory");
+  await expectSignedIn(api,secondSite,"Catalog");
+  if(reconnect===0)await api.close();
+ }
+ assert.deepEqual(apps.map(app=>app.state.completedSignIns),[1,1]);
+
+ // The first app really removes its cookie and natively redirects to its sign-in page.
+ assert.equal(await first.viewer.page.evaluate(async()=> (await fetch("/fixture-logout",{method:"POST"})).status),204);
+ await first.viewer.page.goto(apps[0].origin+"/");
+ await first.viewer.page.getByRole("heading",{name:"Sign in"}).waitFor();
+ const login=await api.call("authenticate",{site_id:firstSite,signed_out:true});
+ assert.equal(login.state,"human_login");
+ assert.equal((await api.call("browser_snapshot",{site_id:firstSite})).status,"ROUTE_UNAVAILABLE");
+ await expectSignedIn(api,secondSite,"Catalog");
+ await signIn(first.reauthViewer().page);
+ assert.equal(await first.reauthViewer().returnControl(),true);
+ await expectSignedIn(api,firstSite,"Inventory");
+ assert.deepEqual(apps.map(app=>app.state.completedSignIns),[2,1]);
+
+ // Status polling must not keep the browser or tmpfs profile alive.
+ const browserProcess=profile=>readdirSync("/proc").find(pid=>{
+  if(!/^\d+$/u.test(pid))return false;
+  try{
+   const args=readFileSync("/proc/"+pid+"/cmdline","utf8").split("\0");
+   return args.includes("--user-data-dir="+profile)&&!args.some(arg=>arg.startsWith("--type="));
+  }
+  catch{return false;}
+ });
+ const firstProcess=browserProcess(first.profile),secondProcess=browserProcess(second.profile);
+ assert.ok(firstProcess&&secondProcess);
+ const end=Date.now()+15000;
+ while((existsSync(second.profile)||browserProcess(second.profile))&&Date.now()<end){
+  await api.call("auth_status",{site_id:secondSite});
+  await api.call("site_list");
+  await new Promise(resolve=>setTimeout(resolve,200));
+ }
+ assert.equal(existsSync(second.profile),false);
+ assert.equal(second.viewer.page.isClosed(),true);
+ assert.equal(browserProcess(second.profile),undefined);
+ assert.equal((await api.call("auth_status",{site_id:secondSite})).state,"closed_idle");
+ assert.equal(existsSync(first.profile),true);
+ assert.equal(first.viewer.page.isClosed(),false);
+ assert.equal(browserProcess(first.profile),firstProcess);
+ await expectSignedIn(api,firstSite,"Inventory");
+ assert.equal((await api.call("logout",{site_id:firstSite})).status,"OK");
+ assert.equal((await api.call("auth_status",{site_id:firstSite})).state,"closed_logout");
+ assert.equal(existsSync(first.profile),false);
+});

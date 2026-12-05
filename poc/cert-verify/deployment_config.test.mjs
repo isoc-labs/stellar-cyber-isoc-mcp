@@ -5,13 +5,16 @@ import {randomBytes,createHash} from "node:crypto";
 import {mkdtemp,writeFile,symlink,rm,readFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
-import {validateDeploymentConfig,readDeploymentConfig,deploymentPreflight,openConfiguredNativeRuntime} from "./deployment_config.mjs";
+import {validateDeploymentConfig,readDeploymentConfig,deploymentPreflight,openConfiguredNativeRuntime,playwrightDeploymentPreflight,openConfiguredPlaywrightRuntime} from "./deployment_config.mjs";
 const base={version:1,mode:"personal",resource:"https://gateway.example.invalid/mcp",redirects:["https://client.example.invalid/callback"],port:18546,maxSessions:1};
 test("shared deployment configuration rejects unknown fields, invalid resource and capacity",()=>{
  const c=validateDeploymentConfig(base);
  assert.equal(validateDeploymentConfig({...base,rustProfile:"release"}).rustProfile,"release");assert.ok(Object.isFrozen(c)&&Object.isFrozen(c.redirects));
  assert.equal(validateDeploymentConfig({...base,mode:"central",maxSessions:20}).maxSessions,20);
- for(const x of [{password:"fixture"},{rustProfile:"../release"},{rustProfile:null},{mode:"other"},{version:2},{maxSessions:2},{port:0},{resource:"http://gateway.example.invalid/mcp"},{resource:"https://gateway.example.invalid/mcp?"},{redirects:["http://external.example.invalid/callback"]},{maxSessions:0}]){
+ const lifecycle=validateDeploymentConfig({...base,idleTtlMs:60000,maxSitesPerConnection:3});
+ assert.equal(lifecycle.idleTtlMs,60000);
+ assert.equal(lifecycle.maxSitesPerConnection,3);
+ for(const x of [{idleTtlMs:0},{idleTtlMs:2147483648},{maxSitesPerConnection:0},{maxSitesPerConnection:21},{password:"fixture"},{rustProfile:"../release"},{rustProfile:null},{mode:"other"},{version:2},{maxSessions:2},{port:0},{resource:"http://gateway.example.invalid/mcp"},{resource:"https://gateway.example.invalid/mcp?"},{redirects:["http://external.example.invalid/callback"]},{maxSessions:0}]){
   assert.throws(()=>validateDeploymentConfig({...base,...x}),{code:"INVALID_DEPLOYMENT_CONFIG"});
  }
 });
@@ -47,7 +50,9 @@ test("development ingress candidate matches the dedicated runtime port and resou
  assert.equal(config.rustProfile,"release");
  assert.equal(config.resource,"https://dp.isoc.ooo/mcp");
  const ports=[...ingress.matchAll(/127[.]0[.]0[.]1:([0-9]+)/g)].map(m=>Number(m[1]));
- assert.deepEqual(ports,[config.port,config.port]);
+ // MCP/OAuth routes and the trusted native-login subtree: proxy_pass and Host each.
+ assert.deepEqual(ports,Array(6).fill(config.port));
+ assert.match(ingress,/location \^~ \/native-login\/ \{/);
  for(const name of ["personal.example.json","central.example.json"]){
   const other=validateDeploymentConfig(JSON.parse(await readFile(new URL(name,root),"utf8")));
   assert.notEqual(config.port,other.port);
@@ -89,4 +94,20 @@ test("configured deployment requires browser consent before calling its trusted 
    assert.equal(approvals,1);assert.equal(runtime.stats().runtimeStarts,0);
  }finally{await runtime.close();}
  assert.equal(closed,1);
+});
+
+
+test("configured Playwright preflight reports prerequisites without opening an owner session",async()=>{
+ const s=createServer();await new Promise(r=>s.listen(0,"127.0.0.1",r));
+ const port=s.address().port;
+ try{
+   const result=await playwrightDeploymentPreflight({...base,port});
+   for(const key of ["playwright_ready","memory_profile_available","openssl_available"])
+     assert.equal(typeof result[key],"boolean");
+   assert.equal(result.loopback_port_available,false);
+   assert.equal(result.prerequisites_ready,false);
+   assert.equal(result.native_login_verified,false);
+   await assert.rejects(openConfiguredPlaywrightRuntime({...base,port}),/Trusted Playwright controller configuration required/);
+   assert.equal(s.listening,true);
+ }finally{await new Promise(r=>s.close(r));}
 });

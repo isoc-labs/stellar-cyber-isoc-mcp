@@ -1,0 +1,694 @@
+import {protectedBrowserView} from "./playwright_protected_view.mjs";
+import {createSemanticObserver} from "./playwright_semantics.mjs";
+import {universalRefActions} from "./universal_policy.mjs";
+import {fileId} from "./file_spool.mjs";
+import {renderOriginalPng,validCapture} from "./playwright_capture.mjs";
+const exact=(value,fields)=>value&&Object.getPrototypeOf(value)===Object.prototype&&
+  Reflect.ownKeys(value).length===fields.length&&fields.every(key=>Object.hasOwn(value,key));
+const text=value=>typeof value==="string"&&value.length<=256&&!/[\x00-\x1f\x7f-\x9f]/u.test(value);
+const opaque=value=>typeof value==="string"&&/^[a-f0-9-]{36}$/u.test(value);
+// Generic Browser Core actions on any observed same-origin page. Nothing here names a product page, route or label:
+// the target is a current document-bound reference, the action uses native Playwright actionability, and the effect it
+// can cause is judged by the request boundary (effect gate / adapter policy), never by the control's label.
+const genericRefActions=new Set([...universalRefActions,"download","request_upload","upload","request_effect","execute_effect"]);
+const pressKeys=new Set(["Enter","Escape","Tab","ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Space","Backspace","Delete","Home","End","PageDown","PageUp"]);
+const witnessRoles=new Set(["heading","tab","region","status","columnheader","rowheader","cell","button","link","textbox","searchbox","checkbox","radio","switch","combobox","listitem","row","menuitem","menuitemcheckbox","menuitemradio",
+  "treeitem","dialog","alertdialog","option","alert","navigation","main","table"]);
+const timeout=5000;
+const batchMaxSteps=4,batchDeadlineMs=30000;
+const actionFields={fill:["text"],choose:["text"],press:["key"],check:["checked"],request_effect:["effect_id"],execute_effect:["effect_id"]};
+const validAction=input=>typeof input?.kind==="string"&&genericRefActions.has(input.kind)&&
+  exact(input,["kind","revision","ref",...(actionFields[input.kind]??[])])&&
+  opaque(input.revision)&&opaque(input.ref)&&(!["request_effect","execute_effect"].includes(input.kind)||typeof input.effect_id==="string"&&/^[a-z][a-z0-9_-]{0,47}$/u.test(input.effect_id))&&((input.kind!=="fill"&&input.kind!=="choose")||text(input.text))&&
+  (input.kind!=="press"||pressKeys.has(input.key))&&(input.kind!=="check"||typeof input.checked==="boolean");
+// An approved same-origin document addressed without a product-specific surface name. An explicit path must be reviewed.
+const pagePath=/^\/[^\s#\\]{0,512}$/u;
+const pageTarget=input=>input&&Object.getPrototypeOf(input)===Object.prototype&&input.surface==="page"&&
+  (exact(input,["surface"])||(exact(input,["surface","path"])&&typeof input.path==="string"&&pagePath.test(input.path)&&!input.path.startsWith("//")));
+const validObserve=input=>exact(input,["view",...(Object.hasOwn(input??{},"since")?["since"]:[])])&&
+  ["compact","interactive"].includes(input.view)&&(!Object.hasOwn(input,"since")||opaque(input.since));
+const validReady=(input,isTarget)=>exact(input,["target","witnesses","wait_ms"])&&isTarget(input.target)&&
+  Number.isInteger(input.wait_ms)&&input.wait_ms>=0&&input.wait_ms<=timeout&&
+  Array.isArray(input.witnesses)&&input.witnesses.length>=1&&input.witnesses.length<=3&&
+  input.witnesses.every(witness=>exact(witness,["role","name",...(Object.hasOwn(witness??{},"selected")?["selected"]:[])])&&
+    witnessRoles.has(witness.role)&&text(witness.name)&&!!witness.name.trim()&&
+    (!Object.hasOwn(witness,"selected")||(witness.role==="tab"&&typeof witness.selected==="boolean")));
+const invalid=()=>Promise.resolve({status:"INVALID_INPUT"});
+
+export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>false,artifacts=null,transfer=null,deviceScaleFactor=1,readVisibleObject=null,effectGate=null,requestFailures=()=>[],initializationRecovery=()=>"SKIPPED",product=null,approvedPage=()=>false,approvedFrame=null,approvedFrameCapture=null,downloadBrowserLink=null,requestBrowserUpload=null,executeBrowserUpload=null,reviewedEffects=null,requestBrowserEffect=null,executeBrowserEffect=null,openedPages=null,policyProfile="reviewed"}={}){
+  const universal=policyProfile==="universal";
+  const unsupportedAction=()=>({status:universal?"INVALID_INPUT":"EFFECT_NOT_REVIEWED"});
+  if(!product&&!effectGate)throw Error("Generic browser effect gate required");
+  const controls=product?.controls??{};
+  // The generic interface may also address a canonical, already reviewed
+  // product route. Resolve the adapter's existing contract instead of requiring
+  // the client to translate a discovered URL into a product-specific tool target.
+  function genericPathAllowed(path){
+    if(!product||approvedPage(path))return true;
+    try{
+      const url=new URL(path,origin);
+      if(url.origin!==origin||url.username||url.password||url.hash||url.pathname+url.search!==path)return false;
+      const reviewed=product.reviewedLink?.(path,url.href,origin,origin);
+      return !!reviewed&&product.navigationTarget(reviewed)===path;
+    }catch{return false;}
+  }
+  const genericPath=input=>pageTarget(input)&&typeof input.path==="string"&&genericPathAllowed(input.path)?input.path:null;
+  function absoluteTarget(input){
+    if(!universal||!exact(input,["surface","url"])||input.surface!=="page"||typeof input.url!=="string"||
+       input.url.length>2048||/[\s#\\]/u.test(input.url))return null;
+    try{
+      const url=new URL(input.url);
+      return url.origin===origin&&url.protocol==="https:"&&!url.username&&!url.password?url.href:null;
+    }catch{return null;}
+  }
+  const navigationTarget=input=>product?.navigationTarget(input)??genericPath(input)??absoluteTarget(input);
+  const isTarget=input=>!!navigationTarget(input)||pageTarget(input)&&(!product||input.path===undefined);
+  const validBrowserCapture=input=>validCapture(input)&&(input.kind!=="element"||
+    (Object.hasOwn(input,"control")?Object.hasOwn(controls,input.control):opaque(input.revision)&&opaque(input.ref)));
+  const validProfileAction=input=>universal&&input?.kind==="upload"?
+    exact(input,["kind","revision","ref","file_ids",...(Object.hasOwn(input,"drop")?["drop"]:[])])&&
+      (!Object.hasOwn(input,"drop")||input.drop===true)&&opaque(input.revision)&&opaque(input.ref)&&
+      Array.isArray(input.file_ids)&&input.file_ids.length>0&&input.file_ids.length<=16&&input.file_ids.every(fileId):
+    validAction(input)&&(!universal||universalRefActions.includes(input.kind));
+  const batchValidators={navigate:navigationTarget,ready:input=>validReady(input,isTarget),act_ref:validProfileAction,
+    observe:validObserve,capture:validBrowserCapture,inspect_object:product?.validObject};
+  if(![1,2].includes(deviceScaleFactor))throw Error("Unsupported browser device scale factor");
+  let busy=false,batchReservation=null,clientGeneration=0;
+  const semantics=createSemanticObserver(page,approvedFrame,universal,!!transfer);
+  const protectedView=()=>protectedBrowserView(page,{approvedFrame,universal});
+  function clearClientState(){
+    clientGeneration++;
+    semantics.invalidate();
+    effectGate?.drainBlocked?.();
+    requestFailures();
+  }
+  // The generic core observes same-origin pages. A product may require a reviewed surface before exposing data.
+  function scope(){
+    const url=new URL(page.url());
+    if(url.origin!==origin)return null;
+    const described=product?.describeSurface(url);
+    if(described)return described;
+    return !product||approvedPage(url.pathname+url.search)?{surface:"page"}:null;
+  }
+  const location=()=>scope()?.surface??null;
+  function targetIsCurrent(target){
+    const shown=scope();
+    if(!shown)return false;
+    if(target.surface==="page"){
+      // An unspecified generic page means the currently authorized document.
+      // An explicit path still requires the exact reviewed address.
+      if(Object.hasOwn(target,"url"))return absoluteTarget(target)===page.url();
+      if(target.path===undefined)return true;
+      const current=new URL(page.url());
+      return current.pathname+current.search===target.path&&genericPathAllowed(target.path);
+    }
+    if(shown.surface!==target.surface)return false;
+    return product?.matchesTarget(shown,target)===true;
+  }
+  function budget(limit,reservation){
+    return reservation===null?limit:Math.max(1,Math.min(limit,Math.ceil(reservation.expires-performance.now())));
+  }
+  async function run(action,reservation=null,trackFiles=false){
+    if(busy||batchReservation!==reservation)return {status:"BROWSER_BUSY"};
+    const generation=reservation?.generation??clientGeneration;
+    const authorized=async()=>(await verify()).authenticated===true&&generation===clientGeneration;
+    busy=true;
+    try{
+      if(!await authorized())return {status:"AUTH_REQUIRED"};
+      if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+      if(reservation?.expect&&!targetIsCurrent(reservation.expect))return {status:"PRECONDITION_FAILED"};
+      const mark=trackFiles?transfer?.mark():undefined;
+      const prior=trackFiles&&openedPages?new Set(openedPages().map(entry=>entry.id)):null;
+      let result=await action();
+      if(mark!==undefined){
+        if(result.status!=="OK")await settleNetwork(budget(3000,reservation));
+        const {downloads,failures}=await transfer.settle(mark,budget(3000,reservation));
+        if(failures.length||downloads.length)result={...result,
+          status:result.status==="UPLOAD_FAILED"?result.status:failures[0]??"OK",data:{...result.data,...(downloads.length?{downloads}:{}),
+            ...(failures.length?{download_failures:failures}:{})}};
+      }
+      if(prior&&result.status==="OK"){
+        const page_ids=openedPages().filter(entry=>!prior.has(entry.id)).map(entry=>entry.id);
+        if(page_ids.length)result={...result,data:{...result.data,page_ids}};
+      }
+      return await authorized()?result:{status:"AUTH_REQUIRED"};
+    }catch{
+      return await authorized()?{status:"BROWSER_UNAVAILABLE"}:{status:"AUTH_REQUIRED"};
+    }finally{busy=false;}
+  }
+  function action(parameters,fields,validate,perform){
+    if(!exact(parameters,["control",...fields])||typeof parameters.control!=="string"||
+       !Object.hasOwn(controls,parameters.control)||!validate(parameters))return Promise.resolve({status:"INVALID_INPUT"});
+    const input={...parameters},control=controls[input.control];
+    return run(async()=>{
+      const surface=location();
+      if(!control.surfaces.includes(surface))return {status:"SURFACE_NOT_OBSERVED"};
+      const locator=control.locator(page);
+      if(await locator.count()!==1)return {status:"CONTROL_NOT_OBSERVED"};
+      const dispatch=async()=>{
+        await perform(locator,input);
+        const updated=location();
+        return updated?{status:"OK",data:{surface:updated,control:input.control}}:{status:"SURFACE_NOT_OBSERVED"};
+      };
+      return effectGate?leased(dispatch,{surface,control:input.control}):dispatch();
+    });
+  }
+  // In-flight browser requests, to know when an interaction has settled.
+  const inflight=new Set();
+  if(typeof page.on==="function"){
+    page.on("request",request=>{inflight.add(request);});
+    for(const event of ["requestfinished","requestfailed"])page.on(event,request=>{inflight.delete(request);});
+  }
+  async function settleNetwork(limitMs){
+    const end=performance.now()+limitMs;
+    let quiet=0;
+    while(performance.now()<end){
+      quiet=inflight.size===0?quiet+50:0;
+      if(quiet>=300)return true;
+      await new Promise(resolve=>setTimeout(resolve,50));
+    }
+    return false;
+  }
+  const clickable=new Set(["button","link","tab","menuitem","menuitemcheckbox","menuitemradio","treeitem","checkbox","radio","switch","option","combobox","listbox","slider"]);
+  const fillable=new Set(["textbox","searchbox","spinbutton","combobox"]);
+  const togglable=new Set(["checkbox","switch","radio","menuitemcheckbox","menuitemradio"]);
+  // Run one interaction inside an effect lease and report what the request boundary refused during it.
+  // The status string stays EFFECT_BLOCKED for any gateway-refused request. This says what was refused: only reads
+  // (the action may have been delivered and a document may have loaded) or an effect. Counts only; no request detail.
+  function denialSummary(blocked){
+    const counts={effect:0,read:0,render:0,navigation:0};
+    for(const item of blocked)if(Object.hasOwn(counts,item.class))counts[item.class]++;
+    const kind=counts.effect===0?"READ_DENIED":counts.read+counts.render+counts.navigation===0?"EFFECT_BLOCKED":"MIXED";
+    return {kind,source:"GATEWAY_POLICY",counts};
+  }
+  function blockedRequests(armedOnly=false){
+    return (effectGate?.drainBlocked?.()??[]).filter(item=>!armedOnly||item.armed).slice(0,8)
+      .map(({id,method,path,class:kind,destination})=>({id,method,path,class:kind,destination}));
+  }
+  async function leased(operation,describe,reservation=null,keepNavigation=false){
+    if(universal){
+      const result=await operation();
+      if(result.status!=="OK")return result;
+      if(!reservation||performance.now()<reservation.expires)
+        await settleNetwork(budget(3000,reservation));
+      const documentFailure=result.data?.request_failures?.[0];
+      const recent=requestFailures();
+      const failures=recent.filter(item=>
+        !(documentFailure&&item.category==="navigation"&&item.status===documentFailure.status)).slice(documentFailure?-7:-8);
+      if(documentFailure)failures.push(documentFailure);
+      return failures.length?{...result,data:{...result.data,request_failures:failures,diagnostic_scope:"recent_session"}}:result;
+    }
+    if(!effectGate)return operation();
+    effectGate.drainBlocked();
+    const release=effectGate.arm();
+    let outcome,failure;
+    try{
+      outcome=await operation();
+      if(!reservation||performance.now()<reservation.expires)
+        await settleNetwork(budget(3000,reservation));
+    }catch(error){failure=error;}
+    finally{release();}
+    const blocked=blockedRequests(true);
+    // A permitted document may render while a separate data/resource request is
+    // denied. Keep the verified document available for observation/readiness.
+    if(blocked.length){
+      if(keepNavigation&&outcome?.status==="OK")
+        return {...outcome,data:{...outcome.data,diagnostic_status:"EFFECT_BLOCKED",denial:denialSummary(blocked),blocked}};
+      return {status:"EFFECT_BLOCKED",data:{...describe,denial:denialSummary(blocked),blocked}};
+    }
+    if(failure)throw failure;
+    return outcome;
+  }
+  async function genericAct(input,data,element,frame,stillCurrent,actionTimeout,reservation){
+    const role=data.role,kind=input.kind;
+    const applicable=["hover","scroll"].includes(kind)||(
+      kind==="click"?clickable.has(role):kind==="fill"?fillable.has(role):kind==="check"?togglable.has(role):
+      kind==="choose"?role==="combobox":kind==="press"?clickable.has(role)||fillable.has(role):kind==="select"?["tab","option","menuitem","menuitemradio","menuitemcheckbox"].includes(role):false);
+    if(!applicable)return unsupportedAction();
+    if(!["hover","scroll"].includes(kind)&&(!data.enabled||!await element.isEnabled()))return {status:"CONTROL_NOT_READY"};
+    if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+    if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+    const shown={surface:data.surface,...(data.object?{object:data.object}:{}),ref:data.ref};
+    let navigated=false;
+    const onNavigate=changed=>{if(changed===frame||changed===page.mainFrame())navigated=true;};
+    page.on?.("framenavigated",onNavigate);
+    try{
+      const result=await leased(async()=>{
+        try{
+          const tab=kind==="select"&&role==="tab";
+          const selection=kind==="select"&&role!=="menuitem";
+          const readSelection=()=>element.evaluate((node,controlRole)=>node instanceof HTMLOptionElement?node.selected:
+            node.getAttribute(controlRole==="menuitemradio"||controlRole==="menuitemcheckbox"?"aria-checked":"aria-selected")==="true",role);
+          if(selection&&await readSelection())
+            return await stillCurrent()?{status:"OK",data:{...shown,outcome:"ALREADY_SELECTED"}}:{status:"STALE_REFERENCE"};
+          if(kind==="click"||kind==="select")await element.click({timeout:actionTimeout()});
+          else if(kind==="hover")await element.hover({timeout:actionTimeout()});
+          else if(kind==="scroll"){
+            await element.scrollIntoViewIfNeeded({timeout:actionTimeout()});
+            if(!await stillCurrent()||!await element.evaluate(node=>{
+              const box=node.getBoundingClientRect();
+              return box.width>0&&box.height>0&&box.left<innerWidth&&box.right>0&&box.top<innerHeight&&box.bottom>0;
+            }))return {status:"OUTCOME_UNVERIFIED"};
+          }else if(kind==="fill"){
+            if(!await element.isEditable())return {status:"CONTROL_NOT_READY"};
+            await element.fill(input.text,{timeout:actionTimeout()});
+            const confirmed=await element.evaluate((node,expected)=>{
+              if(node.isContentEditable)return node.textContent===expected;
+              return (node instanceof HTMLInputElement||node instanceof HTMLTextAreaElement)&&node.value===expected;
+            },input.text);
+            if(!confirmed||!await stillCurrent())return {status:"OUTCOME_UNVERIFIED"};
+          }else if(kind==="check"){
+            await element.setChecked(input.checked,{timeout:actionTimeout()});
+            if(await element.isChecked()!==input.checked)return {status:"OUTCOME_UNVERIFIED"};
+          }else if(kind==="choose"){
+            const chosen=await element.selectOption({label:input.text},{timeout:actionTimeout()});
+            if(chosen.length!==1)return {status:"OUTCOME_UNVERIFIED"};
+          }else if(kind==="press")await element.press(input.key==="Space"?" ":input.key,{timeout:actionTimeout()});
+          if(selection){
+            const until=performance.now()+actionTimeout();
+            for(;;){
+              if(navigated||!await stillCurrent())return {status:"OUTCOME_UNVERIFIED"};
+              if(await readSelection())break;
+              if(performance.now()>=until)return {status:"OUTCOME_UNVERIFIED"};
+              await new Promise(resolve=>setTimeout(resolve,50));
+            }
+          }
+          if(!scope())return {status:"SURFACE_NOT_OBSERVED"};
+          return {status:"OK",data:{...shown,outcome:(["click","press","hover"].includes(kind)||kind==="select"&&!selection)?"DISPATCHED":kind==="scroll"?"IN_VIEW":kind==="fill"?"VALUE_CONFIRMED":
+            kind==="check"?"STATE_CONFIRMED":kind==="choose"?"OPTION_CONFIRMED":tab?"TAB_SELECTED":"SELECTED",
+            ...(navigated?{document_changed:true}:{})}};
+        }catch{return {status:"OUTCOME_UNVERIFIED"};}
+      },shown,reservation);
+      return result;
+    }finally{page.off?.("framenavigated",onNavigate);}
+  }
+  async function actRef(input,reservation=null){
+    if(!validProfileAction(input))return invalid();
+    const actionTimeout=()=>budget(timeout,reservation);
+    return run(()=>location()?semantics.resolve(input,scope,async({data,element,locator,frame,stillCurrent,matchesLink})=>{
+      if(input.kind==="upload"&&universal){
+        if(!transfer||(input.drop?!locator:data.capture_only))return {status:"UPLOAD_TARGET_UNSUPPORTED"};
+        if(!data.enabled)return {status:"CONTROL_NOT_READY"};
+        return leased(()=>transfer.attach(page,element,input.file_ids,stillCurrent,reservation?.expires,input.drop?locator:null),data,reservation);
+      }
+      if(data.capture_only||data.role==="file")return unsupportedAction();
+      if(input.kind==="wait"){
+        try{await element.waitForElementState("stable",{timeout:actionTimeout()});}catch{return {status:"CONTROL_NOT_READY"};}
+        return await stillCurrent()?{status:"OK",data:{...data,outcome:"VISIBLE_STABLE"}}:{status:"STALE_REFERENCE"};
+      }
+      if(["request_effect","execute_effect"].includes(input.kind)){
+        if(!requestBrowserEffect||!executeBrowserEffect||frame!==page.mainFrame()||data.role!=="button"||
+           !data.enabled||!await element.isEnabled()||!await stillCurrent())return unsupportedAction();
+        const target={document:page.url(),effect_id:input.effect_id,control:data.name,revision:input.revision,ref:input.ref};
+        if(input.kind==="request_effect")return requestBrowserEffect(target,stillCurrent);
+        return executeBrowserEffect(target,element,stillCurrent,actionTimeout());
+      }
+      if(["request_upload","upload"].includes(input.kind)){
+        if(!requestBrowserUpload||!executeBrowserUpload||frame!==page.mainFrame()||!data.enabled||!await element.isEnabled())
+          return {status:"FILE_TRANSFER_UNAVAILABLE"};
+        const form=await element.evaluate(node=>{
+          if(!(node instanceof HTMLInputElement)||node.type!=="file"||node.multiple||!node.name||!node.form)return null;
+          const f=node.form;
+          if(f.method!=="post"||f.enctype!=="multipart/form-data"||!["","_self"].includes(f.target)||
+             [...f.elements].some(control=>control!==node&&!(["submit","button"].includes(control.type)&&!control.name)))
+            return null;
+          return {document:location.href,action:f.action,field:node.name};
+        });
+        if(!form||!await stillCurrent())return {status:"FILE_TRANSFER_UNAVAILABLE"};
+        const target={...form,revision:input.revision,ref:input.ref};
+        if(input.kind==="request_upload")return requestBrowserUpload(target,stillCurrent);
+        if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+        return executeBrowserUpload(target,element,stillCurrent,actionTimeout());
+      }
+      if(input.kind==="download"){
+        if(!downloadBrowserLink||data.role!=="link"||!data.enabled||!await element.isEnabled())return {status:"FILE_TRANSFER_UNAVAILABLE"};
+        const link=await element.evaluate(node=>node instanceof HTMLAnchorElement&&node.hasAttribute("download")?
+          {href:node.getAttribute("href"),resolved:node.href}:null);
+        if(!link||!matchesLink(link.href))return {status:"STALE_REFERENCE"};
+        let destination;
+        try{destination=new URL(link.resolved);}catch{return {status:"FILE_TRANSFER_UNAVAILABLE"};}
+        if(destination.origin!==origin||destination.username||destination.password||destination.search||destination.hash)
+          return {status:"FILE_TRANSFER_UNAVAILABLE"};
+        if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+        if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+        return downloadBrowserLink(destination.href,frame,stillCurrent,data,actionTimeout());
+      }
+      if(!universal&&["click","fill","open","press","select"].includes(input.kind)&&await element.evaluate(node=>
+        node.matches('input[type="file"], a[download], area[download]')))
+        return {status:"FILE_TRANSFER_UNAVAILABLE"};
+      if(universal&&input.kind==="open"&&data.role==="link"&&await element.evaluate(node=>node.hasAttribute("download")))
+        return genericAct({...input,kind:"click"},data,element,frame,stillCurrent,actionTimeout,reservation);
+      if(input.kind==="open"){
+        if(data.role!=="link"||frame!==page.mainFrame())return unsupportedAction();
+        if(!data.enabled||!await element.isEnabled())return {status:"CONTROL_NOT_READY"};
+        const link=await element.evaluate(node=>{
+          if(!(node instanceof HTMLAnchorElement)||node.hasAttribute("download"))return null;
+          const href=node.getAttribute("href");
+          const local=typeof href==="string"&&/^#[A-Za-z][A-Za-z0-9_.:-]{0,127}$/u.test(href)&&
+            document.getElementById(href.slice(1))!==null;
+          return {href,resolved:node.href,local};
+        });
+        if(link?.local&&effectGate){
+          const destination=new URL(link.resolved),current=new URL(page.url());
+          if(destination.href===current.href.split("#")[0]+link.href){
+            if(!matchesLink(link.href)||!await stillCurrent())return {status:"STALE_REFERENCE"};
+            if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+            return recoverNavigation(async()=>{
+              const result=await leased(async()=>{
+                try{
+                  const response=await page.goto(destination.href,{waitUntil:"commit",timeout:actionTimeout()});
+                  return {status:response===null?"OK":"OUTCOME_UNVERIFIED"};
+                }catch{return {status:"OUTCOME_UNVERIFIED"};}
+              // Same-document anchors can run hashchange handlers. An effect
+              // blocked by that interaction must still fail the action.
+              },{surface:data.surface},reservation);
+              if(result.status!=="OK")return result;
+              const shown=scope();
+              return shown&&!await protectedView()&&page.url()===destination.href?
+                {status:"OK",data:{...shown,...result.data,outcome:"OPENED"}}:{status:"OUTCOME_UNVERIFIED"};
+            },reservation);
+          }
+        }
+        const target=link&&product?.reviewedLink(link.href,link.resolved,page.url(),origin);
+        if(!target&&link){
+          // Generic page: follow the observed same-origin link target as an explicit navigation inside an effect lease.
+          let destination;
+          try{destination=new URL(link.resolved);}catch{return unsupportedAction();}
+          if(destination.origin!==origin||destination.username||destination.password||destination.hash||
+             !genericPathAllowed(destination.pathname+destination.search))return unsupportedAction();
+          if(!matchesLink(link.href))return {status:"STALE_REFERENCE"};
+          if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+          if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+          const path=destination.pathname+destination.search;
+          return recoverNavigation(()=>leased(async()=>{
+            const result=await followTarget({surface:"page",path},path,reservation,true);
+            return result.status==="OK"?{...result,data:{...result.data,outcome:"OPENED"}}:result;
+          },{surface:data.surface},reservation,true),reservation);
+        }
+        if(!target)return unsupportedAction();
+        if(!matchesLink(link.href))return {status:"STALE_REFERENCE"};
+        if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+        if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
+        // Navigate the reviewed GET target directly. A page's click handler
+        // may run unrelated effects even when the href is otherwise allowed.
+        const path=navigationTarget(target);
+        return recoverNavigation(()=>leased(()=>followTarget(target,path,reservation,true),
+          {surface:data.surface},reservation,true),reservation);
+      }
+      if(!universal&&!effectGate)return unsupportedAction();
+      // SPA controls can navigate to an unreviewed page without issuing a
+      // document request. Recover the previous approved document, never
+      // redispatch the control or follow an unreviewed address.
+      return recoverNavigation(()=>genericAct(input,data,element,frame,stillCurrent,actionTimeout,reservation),
+        reservation,true);
+    }):{status:"SURFACE_NOT_OBSERVED"},reservation,true);
+  }
+  function ready(input,reservation=null){
+    if(!validReady(input,isTarget))return invalid();
+    return run(async()=>{
+      if(!targetIsCurrent(input.target))return {status:"SURFACE_NOT_OBSERVED"};
+      let navigated=false;
+      const documentChanged=()=>{navigated=true;};
+      const frameEvents=["framenavigated","frameattached","framedetached"];
+      for(const event of frameEvents)page.on?.(event,documentChanged);
+      try{
+        if(await protectedView())return {status:"FORBIDDEN"};
+        const documents=approvedFrame?[page,...page.mainFrame().childFrames()]:[page];
+        const candidates=input.witnesses.map(({role,name,selected})=>documents.map(document=>{
+          const idle=document.locator(':not([aria-busy="true"], [aria-busy="true"] *)');
+          const visible=document.getByRole(role,{name,exact:true,...(selected===undefined?{}:{selected})}).filter({visible:true});
+          return {visible,ready:visible.and(idle)};
+        }));
+        const measure=()=>Promise.all(candidates.map(async matches=>{
+          const counts=await Promise.all(matches.map(async({visible,ready})=>[await visible.count(),await ready.count()]));
+          const count=counts.reduce((total,[visible])=>total+visible,0);
+          const ready=counts.reduce((total,[,confirmed])=>total+confirmed,0);
+          return {available:count===1,ready:count===1&&ready===1};
+        }));
+        const busyRegions=()=>universal?page.locator('[aria-busy="true"]:visible').evaluateAll(nodes=>
+          nodes.slice(0,8).map(node=>({
+            role:(node.getAttribute("role")||node.localName==="section"&&node.hasAttribute("aria-label")&&"region"||node.localName).slice(0,40),
+            name:(node.getAttribute("aria-label")??"").replace(/[\x00-\x1f\x7f-\x9f]/gu," ").trim().slice(0,120)
+          }))):[];
+        const started=performance.now(),until=started+budget(input.wait_ms,reservation);
+        let results=await measure(), regions=await busyRegions();
+        while(input.wait_ms>0&&!navigated&&(regions.length||!results.every(result=>result.ready))&&performance.now()<until){
+          await new Promise(resolve=>setTimeout(resolve,Math.min(50,until-performance.now())));
+          if(!navigated){
+            results=await measure();
+            regions=await busyRegions();
+          }
+        }
+        if(await protectedView())return {status:"FORBIDDEN"};
+        if(navigated||!targetIsCurrent(input.target))return {status:"SURFACE_NOT_OBSERVED"};
+        const confirmed=results.filter(result=>result.ready).length;
+        const state=!regions.length&&confirmed===results.length?"READY":
+          !universal&&results.some(result=>result.available&&!result.ready)?"LOADING":"PARTIAL";
+        const recovery=initializationRecovery();
+        const data={...scope(),state,witnesses_confirmed:confirmed,witnesses_required:results.length,
+          ...(universal?{busy_regions:regions,elapsed_ms:Math.ceil(performance.now()-started),
+            witnesses_matched:input.witnesses.filter((_,index)=>results[index].available)}:{}),
+          ...(["REFRESHED","FAILED","DOCUMENT_CHANGED"].includes(recovery)?{initialization_recovery:recovery}:{})};
+        // A delayed data request can fail after the preceding action's lease.
+        // Report it as recent session evidence, not proof of causality.
+        if(state!=="READY"){
+          const blocked=blockedRequests();
+          const failures=requestFailures();
+          const diagnostic=failures.length?{request_failures:failures.slice(-8),diagnostic_scope:"recent_session"}:{};
+          if(blocked.length)return {status:"EFFECT_BLOCKED",data:{...data,...diagnostic,diagnostic_scope:"recent_session",denial:denialSummary(blocked),blocked}};
+          if(failures.length)return {status:"OK",data:{...data,...diagnostic}};
+
+        }
+        return {status:"OK",data};
+      }finally{for(const event of frameEvents)page.off?.(event,documentChanged);}
+    },reservation);
+  }
+  const sensitiveMask='input, textarea, select, [contenteditable], [role="textbox"], [role="searchbox"], [role="spinbutton"], [data-secret]';
+  function captureSurface(control,reservation,render){
+    return run(async()=>{
+      const shown=scope(),surface=shown?.surface;
+      if(!surface||control&&!control.surfaces.includes(surface))return {status:"SURFACE_NOT_OBSERVED"};
+      if(!artifacts||captureAllowed(surface)!==true)return {status:"FORBIDDEN"};
+      let navigated=false;
+      const navigation=()=>{navigated=true;};
+      const frameEvents=["framenavigated","frameattached","framedetached"];
+      const stillCurrent=async()=>!navigated&&captureAllowed(surface)===true&&JSON.stringify(scope())===JSON.stringify(shown)&&!await protectedView()&&!navigated;
+      const mask=page.locator(sensitiveMask+", iframe, frame");
+      for(const event of frameEvents)page.on?.(event,navigation);
+      try{
+        if(!await stillCurrent())return {status:"FORBIDDEN"};
+        const output=await render({locator:control?.locator(page),mask,dpr:deviceScaleFactor,
+          timeout:budget(timeout,reservation),stillCurrent});
+        return await stillCurrent()?{...output,shown}:{status:"FORBIDDEN"};
+      }finally{for(const event of frameEvents)page.off?.(event,navigation);}
+    },reservation);
+  }
+  // A frame may be observed without granting delivery of its pixels. Only a
+  // separately reviewed exact frame capture contract can unmask its bounded
+  // element region. The normal viewport still masks every frame.
+  async function captureFrameElement(frame,element,options,stillCurrent){
+    const url=frame.url();
+    if(!approvedFrameCapture?.(url)||frame.parentFrame()!==page.mainFrame()||!await stillCurrent())
+      return {status:"FORBIDDEN"};
+    const owner=await frame.frameElement();
+    try{
+      const selector=await owner.evaluate(node=>{
+        const src=node.getAttribute("src");
+        return node instanceof HTMLIFrameElement&&src&&!node.hasAttribute("srcdoc")?
+          "iframe[src="+CSS.escape(src)+"]":null;
+      });
+      if(!selector)return {status:"FORBIDDEN"};
+      const locator=page.locator(selector);
+      const viewport=page.viewportSize(),bounds=await element.boundingBox(),outer=await owner.boundingBox();
+      if(!viewport||!bounds||!outer)return {status:"CAPTURE_LIMIT"};
+      const rect={x:Math.ceil(bounds.x),y:Math.ceil(bounds.y),
+        width:Math.floor(bounds.x+bounds.width)-Math.ceil(bounds.x),
+        height:Math.floor(bounds.y+bounds.height)-Math.ceil(bounds.y)};
+      const inside=(box,area)=>box.x>=area.x&&box.y>=area.y&&
+        box.x+box.width<=area.x+area.width&&box.y+box.height<=area.y+area.height;
+      if(rect.width<1||rect.height<1||!inside(bounds,{x:0,y:0,...viewport})||!inside(bounds,outer))
+        return {status:"CAPTURE_LIMIT"};
+      const sameBox=async(handle,box)=>JSON.stringify(await handle.boundingBox())===JSON.stringify(box);
+      const sameFrame=async()=>await stillCurrent()&&frame.url()===url&&approvedFrameCapture(url)&&
+        frame.parentFrame()===page.mainFrame()&&await locator.count()===1&&
+        await locator.evaluate((node,expected)=>node===expected,owner)&&
+        await sameBox(owner,outer)&&await sameBox(element,bounds)&&await stillCurrent();
+      if(!await sameFrame())return {status:"FORBIDDEN"};
+      const mask=[page.locator(sensitiveMask),page.locator("iframe:not("+selector+"), frame"),frame.locator(sensitiveMask)];
+      const result=await renderOriginalPng(page,{kind:"region",rect},{...options,mask,stillCurrent:sameFrame});
+      return await sameFrame()?result:{status:"FORBIDDEN"};
+    }finally{await owner.dispose();}
+  }
+  async function capture(input,reservation=null){
+    if(!validBrowserCapture(input))return invalid();
+    const control=input.kind==="element"?controls[input.control]:null;
+    const generation=clientGeneration;
+    const output=await captureSurface(control,reservation,options=>{
+      if(!Object.hasOwn(input,"ref"))return renderOriginalPng(page,input,options);
+      return semantics.resolve(input,scope,async({element,frame,stillCurrent})=>{
+        const sameTarget=async()=>await options.stillCurrent()&&await stillCurrent();
+        if(frame!==page.mainFrame())return captureFrameElement(frame,element,options,sameTarget);
+        const captured=await renderOriginalPng(page,input,{...options,element,stillCurrent:sameTarget});
+        return await sameTarget()?captured:{status:"STALE_REFERENCE"};
+      });
+    });
+    if(generation!==clientGeneration)return {status:"AUTH_REQUIRED"};
+    return output.status==="OK"?artifacts.store(output.bytes,output.shown.surface,true,output.shown.object,
+      output.expected&&{width:output.expected.width*output.dpr,height:output.expected.height*output.dpr}):{status:output.status};
+  }
+  async function preview(input){
+    if(!exact(input,[]))return invalid();
+    const generation=clientGeneration;
+    const output=await captureSurface(null,null,async({mask,timeout:limit})=>{
+      const size=page.viewportSize();
+      if(!size||size.width>1280||size.height>720)return {status:"PREVIEW_TOO_LARGE"};
+      const image=await page.screenshot({type:"jpeg",quality:65,scale:"css",animations:"disabled",mask:[mask],timeout:limit});
+      if(image.length>512*1024)return {status:"PREVIEW_TOO_LARGE"};
+      return {status:"OK",image,size};
+    });
+    if(generation!==clientGeneration)return {status:"AUTH_REQUIRED"};
+    return output.status==="OK"?{status:"OK",image:output.image,data:{...output.shown,...output.size,masked:true}}:{status:output.status};
+  }
+  function inspectObject(input,reservation=null){
+    if(!product?.validObject(input))return invalid();
+    return run(async()=>{
+      const shown=scope(),object=shown?.object;
+      if(object?.kind!==input.kind)return {status:"SURFACE_NOT_OBSERVED"};
+      let navigated=false;
+      const onNavigate=frame=>{if(page.mainFrame()===frame)navigated=true;};
+      page.on("framenavigated",onNavigate);
+      try{
+        if(await protectedView())return {status:"FORBIDDEN"};
+        if(navigated)return {status:"SURFACE_NOT_OBSERVED"};
+        const result=await readVisibleObject(object,input);
+        if(await protectedView())return {status:"FORBIDDEN"};
+        if(navigated||JSON.stringify(scope())!==JSON.stringify(shown))return {status:"SURFACE_NOT_OBSERVED"};
+        if(result.status==="OK"&&!product.matchesReadback(object,result.data))
+          return {status:"SURFACE_NOT_OBSERVED"};
+        return result;
+      }finally{page.off("framenavigated",onNavigate);}
+    },reservation);
+  }
+  function observe(input,reservation=null){
+    if(!validObserve(input))return invalid();
+    return run(async()=>{
+      if(!location())return {status:"SURFACE_NOT_OBSERVED"};
+      const result=await semantics.snapshot(input,scope);
+      if(result.status!=="OK")return result;
+      const effects=reviewedEffects?.(page.url())??[];
+      return effects.length?{...result,data:{...result.data,reviewed_effects:effects}}:result;
+    },reservation);
+  }
+  function navigate(parameters,reservation=null){
+    const path=navigationTarget(parameters);
+    if(!path)return invalid();
+    return run(()=>recoverNavigation(()=>leased(()=>followTarget(parameters,path,reservation),
+      {surface:parameters.surface},reservation,true),reservation),reservation,true);
+  }
+  async function recoverNavigation(perform,reservation,unapprovedOnly=false){
+    const previous=scope()?new URL(page.url()):null,generation=clientGeneration;
+    let success=false;
+    try{
+      const result=await perform();
+      success=result.status==="OK";
+      return result;
+    }finally{
+      // The page can insert its own history entries. Only revisit the exact previously authorized URL.
+      if(!success&&previous&&!previous.username&&!previous.password&&!previous.hash&&page.url()!==previous.href&&
+         (!unapprovedOnly||!scope())&&(!reservation||performance.now()<reservation.expires)&&generation===clientGeneration){
+        try{
+          if((await verify()).authenticated===true&&generation===clientGeneration&&
+             (!reservation||performance.now()<reservation.expires))
+            await page.goto(previous.href,{waitUntil:"domcontentloaded",timeout:budget(8000,reservation)});
+        }catch{}
+      }
+    }
+  }
+  async function followTarget(parameters,path,reservation,exactAddress=false){
+    try{
+      const destination=new URL(path,origin);
+      const response=await page.goto(destination.href,{waitUntil:"domcontentloaded",timeout:budget(15000,reservation)});
+      if(universal&&response&&!response.ok()&&scope()&&response.url()===page.url()){
+        const shown=scope(),failure={source:"upstream",status:response.status(),category:"navigation"};
+        try{
+          const observed=await semantics.snapshot({view:"compact"},scope);
+          const fragments=observed.data?.items.map(item=>item.text||item.name).filter(Boolean);
+          const message=[...new Set(fragments)].join(" ").slice(0,512);
+          if(message)failure.message=message;
+        }catch{/* Preserve the committed target response if its visible text cannot be projected. */}
+        return {status:"OK",data:{...shown,request_failures:[failure]}};
+      }
+      if([401,403].includes(response?.status()))return {status:"FORBIDDEN"};
+      if(response&&response.status()>=500)return {status:"UPSTREAM_ERROR"};
+      if(response?.ok()!==true||!targetIsCurrent(parameters)||(exactAddress&&page.url()!==destination.href))
+        return {status:"SURFACE_NOT_OBSERVED"};
+      return {status:"OK",data:scope()};
+    }catch{return {status:"UPSTREAM_ERROR"};}
+  }
+  const objectTool=product&&typeof readVisibleObject==="function"?{inspect_object:inspectObject}:{};
+  const batchOperations=Object.freeze({navigate,ready,act_ref:actRef,observe,capture,...objectTool});
+  async function batch(input){
+    if(!exact(input,["steps"])||!Array.isArray(input.steps)||input.steps.length<1||input.steps.length>batchMaxSteps||
+       !input.steps.every(step=>exact(step,["op","args",...(Object.hasOwn(step??{},"expect")?["expect"]:[])])&&
+         typeof step.op==="string"&&Object.hasOwn(batchOperations,step.op)&&batchValidators[step.op](step.args)&&
+         (!Object.hasOwn(step,"expect")||isTarget(step.expect))))
+      return invalid();
+    if(busy||batchReservation)return {status:"BROWSER_BUSY"};
+    const reservation={expires:performance.now()+batchDeadlineMs,expect:null,generation:clientGeneration};
+    batchReservation=reservation;
+    const results=[];
+    try{
+      for(const step of input.steps){
+        reservation.expect=step.expect??null;
+        const result=await batchOperations[step.op](step.args,reservation);
+        if(result.status==="AUTH_REQUIRED")return result;
+        results.push({op:step.op,...result});
+        const reason=result.status!=="OK"?result.status:step.op==="ready"&&result.data.state!=="READY"?result.data.state:null;
+        if(reason)return {status:"OK",data:{complete:false,stopped_at:results.length-1,stop_reason:reason,results}};
+      }
+      return {status:"OK",data:{complete:true,results}};
+    }finally{batchReservation=null;}
+  }
+  return Object.freeze({
+    ...(transfer?{artifact_list:input=>exact(input,[])?artifacts.list():invalid(),file_put:artifacts.put}:{}),capture,preview,act_ref:actRef,ready,observe,navigate,batch,clearClientState,...objectTool,
+    inspect_ref:input=>{
+      if(!exact(input,["revision","ref"])||!opaque(input.revision)||!opaque(input.ref))
+        return Promise.resolve({status:"INVALID_INPUT"});
+      return run(async()=>location()?semantics.resolve(input,scope):{status:"SURFACE_NOT_OBSERVED"});
+    },
+    snapshot:(parameters=null)=>parameters!==null?invalid():universal?observe({view:"compact"}):run(async()=>{
+      const shown=scope(),surface=shown?.surface;
+      // The reviewed control catalog describes reviewed surfaces only; generic pages are observed through observe.
+      if(!surface||surface==="page")return {status:"SURFACE_NOT_OBSERVED"};
+      const available=[];
+      for(const [id,control] of Object.entries(controls)){
+        if(!control.surfaces.includes(surface))continue;
+        const locator=control.locator(page);
+        if(await locator.count()===1&&await locator.isVisible())available.push(id);
+      }
+      if(JSON.stringify(scope())!==JSON.stringify(shown))return {status:"SURFACE_NOT_OBSERVED"};
+      return {status:"OK",data:{...shown,controls:available}};
+    }),
+    ...(!universal?{click:input=>action(input,[],({control})=>!controls[control].editable,locator=>locator.click({timeout})),
+    select:input=>action(input,[],({control})=>controls[control].selectable,locator=>locator.click({timeout})),
+    hover:input=>action(input,[],()=>true,locator=>locator.hover({timeout})),
+    wait:input=>action(input,[],()=>true,locator=>locator.waitFor({state:"visible",timeout})),
+    fill:input=>action(input,["text"],({control,text:value})=>controls[control].editable===true&&text(value),
+      (locator,input)=>locator.fill(input.text,{timeout})),
+    search:input=>action(input,["text"],({control,text:value})=>controls[control].searchable&&text(value)&&!!value.trim(),
+      async(locator,input)=>{await locator.fill(input.text,{timeout});await locator.press("Enter",{timeout});}),
+    keypress:input=>action(input,["key"],({control,key})=>key==="Escape"||(controls[control].searchable&&key==="Enter"),
+      (locator,input)=>locator.press(input.key,{timeout}))}:{}),
+    scroll:input=>{
+      if(!exact(input,["pixels"])||!Number.isSafeInteger(input.pixels)||input.pixels===0||Math.abs(input.pixels)>2000)
+        return Promise.resolve({status:"INVALID_INPUT"});
+      const {pixels}=input;
+      return run(async()=>{
+        const surface=location();
+        if(!surface)return {status:"SURFACE_NOT_OBSERVED"};
+        await page.mouse.wheel(0,pixels);
+        return location()===surface?{status:"OK",data:{surface}}:{status:"SURFACE_NOT_OBSERVED"};
+      });
+    }
+  });
+}

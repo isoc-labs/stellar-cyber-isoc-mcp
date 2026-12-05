@@ -1,0 +1,422 @@
+// Private lifecycle for a pinned Playwright page. The opener supplies transport,
+// the human input channel and deployment-specific authentication hooks.
+import {randomUUID} from "node:crypto";
+import {createBrowserFileTransfer} from "./file_transfer.mjs";
+import {createSessionArtifacts} from "./session_artifacts.mjs";
+import {createBrowserNavigation} from "./playwright_navigation.mjs";
+import {settings} from "./target_settings.mjs";
+import {createNativeLifecycle} from "../cert-verify/native_lifecycle.mjs";
+
+const unavailable=()=>({authenticated:false,binding_invalid:true});
+const duration=value=>Number.isSafeInteger(value)&&value>0&&value<=2147483647;
+
+export function bindPlaywrightSession({page,origin,account,generic=false,revokeHuman,closeBrowser,loginTtlMs,sessionTtlMs,
+  captureAllowed=()=>false,beforeLogout=()=>{},onClosed=()=>{},idleTtlMs=null,onHumanAuthentication=()=>{},onControlVerified=()=>{},requestFailures=()=>[],recoverInitialization=async()=>"SKIPPED",effectGate=null,reviewedScope=null,downloads=null,uploads=null,effects=null,reviewPath=null,projectObject,createSessionAuth,createAdapter=null,spool=null,downloadResponses=null,validateDownload,context=null,tabs=null,policyProfile="reviewed"}){
+  origin=settings(origin).origin;
+  if(!page||!["url","evaluate","once","off"].every(key=>typeof page[key]==="function")||
+     (generic?(policyProfile!=="universal"||account!==undefined||createSessionAuth!==undefined):
+       (typeof account!=="string"||!account||account.length>256||/[\s/\x00-\x1f\x7f]/u.test(account)||typeof createSessionAuth!=="function"))||
+     ![revokeHuman,closeBrowser,captureAllowed,beforeLogout,onClosed,onHumanAuthentication,onControlVerified,requestFailures,recoverInitialization].every(fn=>typeof fn==="function")||
+     !duration(loginTtlMs)||(sessionTtlMs===null?!duration(idleTtlMs):!duration(sessionTtlMs))||
+     (idleTtlMs!==null&&!duration(idleTtlMs)))throw Error("Invalid trusted Playwright binding");
+
+  let phase="HUMAN",timer,handBack,fingerprint=null,humanFingerprint=null,logoutResult,absoluteEnd=0;
+  let reviewGeneration=randomUUID();
+  let clientEpoch=0,initializationRecovery="SKIPPED";
+  let stopTracking;
+  const lifecycle=createNativeLifecycle({onClosed,cleanup:async()=>{
+    phase="CLOSED";
+    clearTimeout(timer);
+    stopTracking?.();
+    if(tabs)context.off("close",browserClosed);
+    page.off("close",browserClosed);
+    page.off("crash",browserClosed);
+    // A verified human sign-in can also be logged out when the member
+    // cancels before hand-back. A late proof cannot publish a binding.
+    try{
+      if(fingerprint||humanFingerprint)await logoutOnce();
+    }finally{
+      await closeBrowser();
+    }
+  }});
+  function endBrowserScope(){
+    phase="CLOSED";
+    reviewedScope?.close();
+    downloads?.close();
+    uploads?.close();
+    effects?.close();
+    transfer?.clear();
+    artifacts.close();
+    clearTimeout(timer);
+  }
+  function browserClosed(reason="error"){
+    endBrowserScope();
+    void lifecycle.nativeClosed(typeof reason==="string"?reason:"error").catch(()=>{});
+  }
+  function deadline(ms,reason="error"){
+    clearTimeout(timer);
+    timer=setTimeout(()=>browserClosed(reason),ms);
+    timer.unref?.();
+  }
+  // Inactivity limit (service mode): only real tool use counts. Background proof
+  // polling (`status`) never extends a session. Optional absolute limits and
+  // native/OAuth revocation still end the binding.
+  function touch(){
+    if(idleTtlMs===null||phase!=="AI")return;
+    const remaining=absoluteEnd-Date.now();
+    deadline(Math.max(1,Math.min(idleTtlMs,remaining)),idleTtlMs<remaining?"idle":"error");
+  }
+  const markActivity=fn=>async(...args)=>{
+    const result=await fn(...args);
+    if(result?.status==="OK"||result?.authenticated===true)touch();
+    return result;
+  };
+  const auth=generic?null:createSessionAuth({page,origin,account,phase:()=>phase,binding:()=>fingerprint??humanFingerprint,beforeLogout});
+  const adapter=policyProfile==="reviewed"?createAdapter?.({account,effectGate,createProof:auth.createProof,
+    active:()=>phase==="AI",generation:()=>phase==="AI"?clientEpoch:null,binding:()=>fingerprint,
+    verifyAI,markActivity,wrapProof:proof=>lifecycle.wrapProof(proof)}):null;
+  const verifiedIdentity=result=>result.authenticated===true&&result.identity_match===true&&
+    result.current_user_read===true&&typeof result.binding==="string"&&/^[a-f0-9]{64}$/.test(result.binding);
+  function onApprovedOrigin(candidate=page){
+    try{return !candidate.isClosed?.()&&(!tabs||!!tabs.find(candidate))&&new URL(candidate.url()).origin===origin;}catch{return false;}
+  }
+  async function genericReady(candidate){
+    if(!onApprovedOrigin(candidate))return false;
+    try{
+      return await (candidate??page).evaluate(expected=>location.origin===expected&&document.readyState!=="loading",origin)===true&&onApprovedOrigin(candidate);
+    }catch{return false;}
+  }
+  function browserControlAvailable(){
+    if(phase!=="AI")return false;
+    if(tabs?tabs.app().length>0:onApprovedOrigin())return true;
+    return false;
+  }
+  async function humanReady(candidate){
+    if(phase!=="HUMAN")return false;
+    if(generic)return await genericReady(candidate)&&phase==="HUMAN";
+    try{
+      const result=await auth.humanIdentity();
+      // Native authentication alone is not proof of the approved account.
+      const verified=verifiedIdentity(result)&&(humanFingerprint===null||humanFingerprint===result.binding);
+      if(phase==="HUMAN"&&typeof result?.authenticated==="boolean")try{onHumanAuthentication(result.authenticated,verified,verified?result.tenant_digest:null);}catch{}
+      if(phase!=="HUMAN"||!verified)return false;
+      humanFingerprint=result.binding;
+      return true;
+    }catch{
+      // A failed proof cannot preserve the previously verified initialization authority.
+      if(phase==="HUMAN")try{onHumanAuthentication(null,false,null);}catch{}
+      return false;
+    }
+  }
+  const unknown=()=>({native_logout_verified:false,post_logout_read_denied:false});
+  function logoutOnce(){
+    logoutResult??=auth.logout().catch(unknown);
+    return logoutResult;
+  }
+  async function verifyAI(){
+    if(phase!=="AI")return phase==="CLOSED"?unavailable():{authenticated:false};
+    if(generic)return browserControlAvailable()?{authenticated:true}:unavailable();
+    try{
+      const value=await (adapter?.status??auth.status)();
+      if(phase==="AI"&&value.authenticated===true)return value;
+    }catch(error){
+      // A probe that could not reach the DP (network failure, timeout, 502/5xx) says nothing about the login: the browser
+      // and its authority are kept and the caller gets a retryable failure. Explicit 401/403, a different identity and
+      // any other proof failure stay terminal below.
+      if(phase==="AI"&&/Native upstream unavailable/u.test(String(error?.message)))
+        throw Object.assign(Error("Upstream unavailable"),{code:"UPSTREAM_UNAVAILABLE"});
+    }
+    if(phase==="AI")browserClosed();
+    return unavailable();
+  }
+  const artifacts=createSessionArtifacts({origin,verify:verifyAI,evictDelivered:policyProfile==="universal",projectObject,validateDownload,spool});
+  // The existing transport proof protocol also requests an identifier-free current-user check.
+  const guarded=adapter?.proof??lifecycle.wrapProof(generic?{status:unavailable,compareVisibleIdentifier:unavailable}:{
+    status:verifyAI,compareVisibleIdentifier:markActivity(expected=>expected==null?verifyAI():unavailable())});
+  const transfer=spool?createBrowserFileTransfer(artifacts,downloadResponses,spool,()=>phase==="AI"):null;
+  transfer?.listen(context);
+  async function downloadBrowserLink(url,frame,stillCurrent,shown,timeout){
+    if(!downloads||!await stillCurrent()||(await verifyAI()).authenticated!==true)return {status:"FILE_TRANSFER_UNAVAILABLE"};
+    const epoch=clientEpoch,permit=downloads.begin(url);
+    if(!permit)return {status:"FILE_TRANSFER_UNAVAILABLE"};
+    try{
+      if(!await stillCurrent()||epoch!==clientEpoch)return {status:"STALE_REFERENCE"};
+      // The request uses the live native browser context. Only the private
+      // relay sees the file bytes; page code receives a status with no body.
+      const status=await frame.evaluate(async({url,marker,timeout})=>{
+        const response=await fetch(url,{method:"GET",credentials:"same-origin",cache:"no-store",redirect:"error",
+          headers:{"x-isoc-native-effect":marker},signal:AbortSignal.timeout(timeout)});
+        return response.status;
+      },{url,marker:permit.marker,timeout});
+      if(status!==204)return {status:"DOWNLOAD_FAILED"};
+      if(epoch!==clientEpoch||(await verifyAI()).authenticated!==true||!await stillCurrent())return {status:"AUTH_REQUIRED"};
+      const result=permit.take();
+      if(!result)return {status:"DOWNLOAD_FAILED"};
+      try{return artifacts.storeDownload(result.bytes,result.contract,shown.surface);}
+      finally{result.bytes.fill(0);}
+    }catch{return {status:"DOWNLOAD_FAILED"};}
+    finally{permit.close();}
+  }
+  async function requestBrowserUpload(target,stillCurrent){
+    if(!uploads||(await verifyAI()).authenticated!==true||!await stillCurrent())return {status:"FILE_TRANSFER_UNAVAILABLE"};
+    const pending=uploads.request({...target,account:fingerprint});
+    return pending?{status:"CONFIRMATION_REQUIRED",data:{confirmation_id:pending.id,filename:pending.filename,
+      review_path:reviewPath,expires_at:pending.expires_at}}:{status:"FILE_TRANSFER_UNAVAILABLE"};
+  }
+  async function executeBrowserUpload(target,element,stillCurrent,timeout){
+    if(!uploads||(await verifyAI()).authenticated!==true||!await stillCurrent())return {status:"FILE_TRANSFER_UNAVAILABLE"};
+    const epoch=clientEpoch,permit=uploads.begin({...target,account:fingerprint});
+    if(!permit)return {status:"CONFIRMATION_REQUIRED"};
+    // A native form submission can replace the execution context while the
+    // MCP call is awaiting it. One deadline covers selection, dispatch,
+    // response and redirect settling; never wait on the detached input.
+    const until=performance.now()+timeout;
+    let committed=false,loaded=false,expired=false,timer;
+    const onNavigate=frame=>{if(frame===page.mainFrame()){committed=true;loaded=false;}};
+    const onLoaded=()=>{if(committed)loaded=true;};
+    page.on("framenavigated",onNavigate);
+    page.on("domcontentloaded",onLoaded);
+    const remaining=()=>Math.max(1,Math.ceil(until-performance.now()));
+    const deadline=new Promise(resolve=>{timer=setTimeout(()=>{
+      expired=true;
+      permit.close();
+      resolve({status:"OUTCOME_UNKNOWN"});
+    },remaining());});
+    const work=(async()=>{
+      if(!permit.active()||!await stillCurrent()||expired||epoch!==clientEpoch)return {status:"STALE_REFERENCE"};
+      await element.setInputFiles({name:permit.name,mimeType:permit.mimeType,buffer:permit.bytes},{timeout:remaining()});
+      if(!permit.started()){
+        if(!permit.active()||!await stillCurrent()||expired||epoch!==clientEpoch)return {status:"OUTCOME_UNKNOWN"};
+        // Schedule the one native submission after the evaluation returns,
+        // rather than holding an evaluation open across document replacement.
+        await element.evaluate((node,expected)=>{
+          const form=node.form;
+          if(!node.isConnected||!form||location.href!==expected.document||form.action!==expected.action||
+             node.name!==expected.field||form.method!=="post"||form.enctype!=="multipart/form-data"||
+             !["","_self"].includes(form.target)||[...form.elements].some(control=>control!==node&&
+               !(["submit","button"].includes(control.type)&&!control.name)))return false;
+          setTimeout(()=>{if(node.isConnected&&node.form===form&&location.href===expected.document&&
+            form.action===expected.action&&node.name===expected.field)form.requestSubmit();},0);
+          return true;
+        },{document:target.document,action:target.action,field:target.field});
+      }
+      while(!expired&&permit.active()&&performance.now()<until){
+        const response=permit.response();
+        if(response!==null&&(!(response>=300&&response<400)||committed&&loaded))break;
+        await new Promise(resolve=>setTimeout(resolve,25));
+      }
+      if(expired||epoch!==clientEpoch||!permit.active())return {status:"OUTCOME_UNKNOWN"};
+      const status=permit.response();
+      if(status===null||status>=300&&status<400&&(!committed||!loaded))return {status:"OUTCOME_UNKNOWN"};
+      if((await verifyAI()).authenticated!==true||expired||epoch!==clientEpoch)return {status:"OUTCOME_UNKNOWN"};
+      if(status===401||status===403)return {status:"FORBIDDEN"};
+      if(status<200||status>=400)return {status:"UPLOAD_FAILED"};
+      return {status:"OK",data:{outcome:"SUBMITTED",http_status:status,verification:"REQUIRES_UI_READBACK"}};
+    })().catch(()=>({status:"OUTCOME_UNKNOWN"}));
+    try{
+      const result=await Promise.race([work,deadline]);
+      // A stuck browser operation must not remain eligible to send a later
+      // request or leave staged files accessible. Close only this binding.
+      if(expired)browserClosed();
+      return result;
+    }finally{
+      clearTimeout(timer);
+      permit.close();
+      page.off("framenavigated",onNavigate);
+      page.off("domcontentloaded",onLoaded);
+      if(!expired&&!committed&&epoch===clientEpoch){
+        // No old-document cleanup on a committed redirect. If the context is
+        // stalled, revoke the binding instead of blocking the tool indefinitely.
+        let cleanupTimer;
+        try{
+          const cleaned=await Promise.race([(async()=>{
+            if(await stillCurrent())await element.setInputFiles([],{timeout:1000});
+            return true;
+          })().catch(()=>false),new Promise(resolve=>{cleanupTimer=setTimeout(()=>resolve(false),1000);})]);
+          if(!cleaned)browserClosed();
+        }finally{clearTimeout(cleanupTimer);}
+      }
+    }
+  }
+  async function requestBrowserEffect(target,stillCurrent){
+    if(!effects||(await verifyAI()).authenticated!==true||!await stillCurrent())return {status:"EFFECT_NOT_REVIEWED"};
+    const pending=effects.request({...target,account:fingerprint});
+    return pending?{status:"CONFIRMATION_REQUIRED",data:{confirmation_id:pending.id,summary:pending.summary,
+      review_path:reviewPath,expires_at:pending.expires_at}}:{status:"EFFECT_NOT_REVIEWED"};
+  }
+  async function executeBrowserEffect(target,element,stillCurrent,timeout){
+    if(!effects||(await verifyAI()).authenticated!==true||!await stillCurrent())return {status:"EFFECT_NOT_REVIEWED"};
+    const epoch=clientEpoch,permit=effects.begin({...target,account:fingerprint});
+    if(!permit)return {status:"CONFIRMATION_REQUIRED"};
+    const until=performance.now()+timeout;
+    try{
+      if(!permit.active()||!await stillCurrent()||epoch!==clientEpoch)return {status:"STALE_REFERENCE"};
+      await element.click({timeout:Math.max(1,Math.floor(until-performance.now()))});
+      while(permit.active()&&permit.response()===null&&performance.now()<until)
+        await new Promise(resolve=>setTimeout(resolve,50));
+      const status=permit.response();
+      if(epoch!==clientEpoch||(await verifyAI()).authenticated!==true||status===null)return {status:"OUTCOME_UNKNOWN"};
+      if(status===401||status===403)return {status:"FORBIDDEN"};
+      if(status<200||status>=400)return {status:"OUTCOME_UNKNOWN"};
+      return {status:"OK",data:{outcome:"SUBMITTED",http_status:status,verification:"REQUIRES_UI_READBACK"}};
+    }catch{return {status:"OUTCOME_UNKNOWN"};}
+    finally{permit.close();}
+  }
+  const navigation=new Map();
+  let actionPage,activeActions=0;
+  // Native download accounting is context-wide. Keep overlapping page actions
+  // from associating another tab's completed download with their result.
+  const tabAction=(candidate,name,fn)=>!tabs||["artifact_list","file_put"].includes(name)?fn:async(...args)=>{
+    if(actionPage&&actionPage!==candidate)return {status:"BROWSER_BUSY"};
+    actionPage=candidate;
+    activeActions++;
+    try{return await fn(...args);}
+    finally{if(--activeActions===0)actionPage=null;}
+  };
+  function pageUi(candidate){
+    if(navigation.has(candidate))return navigation.get(candidate).ui;
+    const verify=tabs?async()=>({authenticated:phase==="AI"&&onApprovedOrigin(candidate)}):verifyAI;
+    const {clearClientState,...browser}=createBrowserNavigation(candidate,origin,verify,
+     {captureAllowed,artifacts,transfer,readVisibleObject:adapter?.readVisibleObject,effectGate,requestFailures,initializationRecovery:()=>initializationRecovery,product:adapter?.product,policyProfile,
+     approvedPage:path=>reviewedScope?.document(path)===true,approvedFrame:reviewedScope?.frame??null,approvedFrameCapture:reviewedScope?.captureFrame??null,downloadBrowserLink:downloads?downloadBrowserLink:null,
+     requestBrowserUpload:uploads?requestBrowserUpload:null,executeBrowserUpload:uploads?executeBrowserUpload:null,
+     openedPages:tabs?()=>tabs.app().filter(entry=>entry.opener===tabs.find(candidate)?.id):null,
+     reviewedEffects:reviewedScope?.effectsFor??null,requestBrowserEffect:effects?requestBrowserEffect:null,executeBrowserEffect:effects?executeBrowserEffect:null});
+    const ui=Object.freeze(Object.fromEntries(Object.entries({...browser,...adapter?.ui})
+      .map(([name,fn])=>[name,markActivity(tabAction(candidate,name,fn))])));
+    navigation.set(candidate,{ui,clearClientState});
+    return ui;
+  }
+  const ui=pageUi(page);
+  const clearBrowserOutput=()=>{for(const entry of navigation.values())entry.clearClientState();};
+  const listPages=()=>phase==="AI"?tabs.app().map(({id,page})=>({id,ui:pageUi(page)})):[];
+  function returnControl(candidate=page){
+    if(handBack)return handBack;
+    if(phase!=="HUMAN")return Promise.resolve(false);
+    handBack=(async()=>{
+      try{
+        if(await Promise.resolve().then(revokeHuman)!==true||phase!=="HUMAN")return false;
+        phase="VERIFYING";
+        if(generic){
+          if(!await genericReady(candidate)||phase!=="VERIFYING")return false;
+          if(tabs){
+            const authenticationOnly=other=>!onApprovedOrigin(other)||
+              other!==candidate&&tabs.find(other)?.visitedExternal;
+            await Promise.all(context.pages().filter(authenticationOnly).map(other=>other.close()));
+            if(!await genericReady(candidate)||phase!=="VERIFYING"||context.pages().some(authenticationOnly))return false;
+          }
+        }else{
+          const result=await auth.identity();
+          if(phase!=="VERIFYING"||!verifiedIdentity(result)||(humanFingerprint!==null&&humanFingerprint!==result.binding))return false;
+          fingerprint=result.binding;
+          humanFingerprint=null;
+          initializationRecovery=await recoverInitialization();
+          if(phase!=="VERIFYING")return false;
+          if(initializationRecovery!=="SKIPPED"){
+            // A refreshed document is not proof of authentication or data readiness.
+            const fresh=await auth.identity();
+            if(phase!=="VERIFYING"||!verifiedIdentity(fresh)||fresh.binding!==fingerprint||
+               fresh.tenant_digest!==result.tenant_digest)return false;
+          }
+          reviewedScope?.enableOrdinary(result.tenant_digest);
+        }
+        onControlVerified();
+        phase="AI";
+        if(!absoluteEnd)absoluteEnd=sessionTtlMs===null?Infinity:Date.now()+sessionTtlMs;
+        const remaining=absoluteEnd-Date.now();
+        deadline(Math.max(1,Math.min(idleTtlMs??Infinity,remaining)),(idleTtlMs??Infinity)<remaining?"idle":"error");
+        return true;
+      }catch{return false;}
+      finally{if(phase!=="AI"&&phase!=="CLOSED")browserClosed();}
+    })();
+    return handBack;
+  }
+  function clearClientState(){
+    if(phase!=="AI")return false;
+    clientEpoch++;
+    reviewGeneration=randomUUID();
+    reviewedScope?.clear();
+    effectGate?.clearGrants();
+    clearBrowserOutput();
+    downloads?.clear();
+    uploads?.clear();
+    effects?.clear();
+    transfer?.clear();
+    artifacts.clear();
+    return true;
+  }
+  function beginReauthentication(){
+    if(policyProfile!=="universal"||phase!=="AI"||activeActions||!clearClientState())return false;
+    phase="HUMAN";
+    handBack=null;
+    humanFingerprint=null;
+    deadline(Math.max(1,Math.min(loginTtlMs,absoluteEnd-Date.now())));
+    return true;
+  }
+  function dispose(){
+    endBrowserScope();
+    return lifecycle.dispose();
+  }
+  if(tabs){
+    context.once("close",browserClosed);
+    stopTracking=tabs.subscribe((entry,removed)=>{
+      if(!removed)return;
+      navigation.get(entry.page)?.clearClientState();
+      navigation.delete(entry.page);
+      const remaining=phase==="HUMAN"?tabs.list():tabs.app();
+      if(phase!=="CLOSED"&&!remaining.length)browserClosed();
+    });
+  }else{
+    page.once("close",browserClosed);
+    page.once("crash",browserClosed);
+  }
+  deadline(loginTtlMs);
+  return Object.freeze({policyProfile,proof:guarded,ui,...(tabs?{listPages}:{}),...(generic?{browserControlAvailable}:{}),...(adapter?{executeNativeOperation:adapter.executeNativeOperation,inspectVisibleCase:()=>ui.inspect_object({kind:"case"}),
+    inspectVisibleAlert:()=>ui.inspect_object({kind:"alert"}),inspectVisibleDashboard:()=>ui.inspect_object({kind:"dashboard"}),
+    inspectPostInstall:ui.post_install_audit}:{}),readArtifact:markActivity(artifacts.read),humanReady,
+    // Trusted in-process authority only (exact confirmations, read scopes); never exposed as an MCP tool.
+    reviewedEffect:async()=>effects&&(await verifyAI()).authenticated===true?effects.view():null,
+    decideReviewedEffect:async(id,generation,decision,stillOwner)=>{
+      if(!effects||generation!==reviewGeneration||(await verifyAI()).authenticated!==true||
+         !await stillOwner()||phase!=="AI"||generation!==reviewGeneration)return false;
+      return effects.decide(id,decision);
+    },
+    reviewedUpload:async()=>uploads&&(await verifyAI()).authenticated===true?uploads.view():null,
+    selectReviewedUpload:async(id,generation,name,bytes,stillOwner)=>{
+      if(!uploads||generation!==reviewGeneration||(await verifyAI()).authenticated!==true||
+         !await stillOwner()||phase!=="AI"||generation!==reviewGeneration)return false;
+      return uploads.select(id,name,bytes);
+    },
+    decideReviewedUpload:async(id,generation,decision,stillOwner)=>{
+      if(!uploads||generation!==reviewGeneration||(await verifyAI()).authenticated!==true||
+         !await stillOwner()||phase!=="AI"||generation!==reviewGeneration)return false;
+      return uploads.decide(id,decision);
+    },
+    reviewAvailable:()=>phase==="AI"&&!!reviewedScope?.choices().length,
+    reviewedBrowserReads:async()=>reviewedScope&&(await verifyAI()).authenticated===true?
+      {generation:reviewGeneration,choices:reviewedScope.choices(),active:reviewedScope.activeId()}:null,
+    approveBrowserReads:async(id,generation,stillCurrent)=>{
+      if(!reviewedScope||generation!==reviewGeneration||(await verifyAI()).authenticated!==true||
+         !await stillCurrent()||phase!=="AI"||generation!==reviewGeneration)return false;
+      if(id===null)reviewedScope.clear();
+      else if(!reviewedScope.activate(id))return false;
+      reviewGeneration=randomUUID();
+      clearBrowserOutput();
+      downloads?.clear();
+      uploads?.clear();
+      effects?.clear();
+      transfer?.clear();
+      artifacts.clear();
+      return true;
+    },
+    clearClientState,beginReauthentication,
+    cancelHuman:()=>{
+      if(phase!=="HUMAN")return Promise.resolve();
+      endBrowserScope();
+      return lifecycle.nativeClosed("revoked");
+    },
+    returnControl,dispose,logoutCurrent:async()=>{
+    await dispose();
+    return logoutResult??unknown();
+  }});
+}

@@ -1,36 +1,52 @@
 # Linux deployment candidates (personal and central)
 
-Both deployment modes share the existing native runtime and Rust execution
-backend. Copy the appropriate example to an operator-managed regular JSON file,
-and replace the fictional HTTPS MCP resource, registered client callback
-templates and loopback port with approved configuration. Personal mode requires
-one session; central mode allows up to 20 independent sessions (candidate bound,
-not a production sizing recommendation). No credentials or native sessions
-belong in this file.
+> Rev19 (2026-12-05): current commands/verified capabilities and prior research remain implementation evidence. Single-site binding, fixed idle logout, product-specific API requirements and earlier transport choices are historical implementation limitations, not future product requirements. The authentication-only viewer is retained by owner amendment: one initial hand-back, then AI-exclusive browser; no repeated takeover. First acceptance includes a real external-IdP SSO app among the two non-Stellar apps. Final technology selection is in DESIGN; current commands and past evidence are unchanged. For current scope and priorities see [PROJECT_CHARTER](../docs/PROJECT_CHARTER.md) and [ROADMAP](../docs/ROADMAP.md). Existing service safeguards and verification authority remain.
 
-Run the prerequisites check from the repository root:
+
+D09 first delivery is centrally hosted Linux service, maximum ten concurrent distinct users with isolated same/mixed-DP sessions; personal installation is later. Existing examples and fixed-account owner-secret launcher are historical/test candidates, not the final multi-user deployment path. The member enrollment and session lifecycle are implemented; verify approved-team admission, 30-minute idle expiry, bounded resources and measured 10-user sizing before service release. No live configuration change authorized.
+
+Direct Playwright is the selected runtime with the existing Rust Core. P1-V/P1-A improve trusted streaming and AI control inside this service; no extra browser engine, Steel, Electron or VNC product dependency.
+
+The central first release has a product capacity of 10 independent pending/active member bindings. Lower configured limits are valid for development; values supported by a parser are not a product sizing guarantee. No credentials or native sessions belong in the deployment config. Personal fixed-owner examples are later/test-only, not the central user flow.
+
+Use the selected direct Playwright launcher for the central service. Connection consent is not product authentication; missing/unready trusted login controller is a hard failure. Do not treat a preflight or transport health check as actual client/DP acceptance. No production approval.
+
+## Prepare direct Playwright
+
+From the repository root, install the lockfile-pinned Node dependencies and Chromium, then build the configured Rust profile.
 
 ```sh
-node poc/cert-verify/deployment_preflight.mjs deploy/personal.example.json
-node poc/cert-verify/deployment_preflight.mjs deploy/central.example.json
+deploy/prepare-playwright-runtime.sh release
+node poc/cert-verify/deployment_preflight.mjs --playwright deploy/central.example.json
 ```
 
-It validates bounded configuration, the configured fixed Rust binary and
-point-in-time loopback port availability. It does not change another service,
-configure ingress, authenticate, or install anything. Exit 0 means only those
-prerequisites passed; exit 1 means an unavailable prerequisite; exit 2 means
-invalid configuration. The port probe briefly binds loopback and releases it;
-actual startup must still handle bind failure. Use a nonconflicting port and
-coordinate ingress separately.
+The Playwright preflight checks the pinned library and browser executable, Linux tmpfs, OpenSSL, configuration, Rust binary and point-in-time listener availability. Use the launcher below; it owns startup and graceful cleanup. Preflight exit 0 proves prerequisites only; exit 1 is unavailable prerequisite, exit 2 is invalid configuration. A nonconflicting port is required. Legacy fixed-target and personal fixture commands are preserved in the [historical deployment guide](https://github.com/isoc-labs/stellar-cyber-isoc-mcp/blob/07dc01ed3faf322c3dd4d5f62d7fce57b996f480/deploy/README.md), not current central instructions.
 
-The trusted server assembly can call `openConfiguredNativeRuntime` with the
-validated configuration and an actual trusted login controller. The configured
-assembly enables the existing browser connection-consent page; it cannot
-combine that page with a custom consent router. Connection approval is not
-product authentication. Missing or unready controllers remain a hard startup failure. No default controller,
-synthetic login fallback, public deployment, user client installation or
-production approval is implied. Native product login and live client acceptance
-remain outstanding.
+## Run the central service (D09, members)
+
+The central service has no shared owner secret and no fixed DP: every member has an independent invitation, their own DP address and DP account, one binding slot, and sees only their own trusted login links.
+
+```sh
+# Operator: one independent invitation per member (shown once; only its SHA-256 is stored, file mode 0600)
+node poc/cert-verify/members_cli.mjs --members-file /etc/isoc-mcp/members.json add alice
+node poc/cert-verify/members_cli.mjs --members-file /etc/isoc-mcp/members.json rotate alice
+node poc/cert-verify/members_cli.mjs --members-file /etc/isoc-mcp/members.json remove alice   # then: systemctl reload isoc-mcp-playwright (SIGHUP) to apply
+node poc/cert-verify/members_cli.mjs --members-file /etc/isoc-mcp/members.json list
+# Service: deployment mode "central", maxSessions up to 10 (pending + active)
+node poc/cert-verify/launcher.mjs --config /etc/isoc-mcp/central.json --members-file /etc/isoc-mcp/members.json
+```
+
+Roster reload (SIGHUP) takes effect for new sign-ins and new connections at once and drops a removed or re-keyed member's open consoles and pending login links. A removed or re-keyed member's running or pending connections are ended at once: their MCP token stops working, the DP session is logged out and the browser profile is removed, and the capacity slot is freed. Other members are not affected. A bad roster file is rejected and the current roster stays in force.
+
+The example central unit is `deploy/isoc-mcp-playwright.service.example`. Install the pinned Playwright Chromium at the service-readable path in `PLAYWRIGHT_BROWSERS_PATH`, outside the home directories protected by the unit. The unit uses `KillMode=mixed` so the Gateway can complete native logout and remove profiles before systemd stops the child processes. Verify the hardened unit and host-level egress on the deployment host.
+
+`members.json` also holds the operator's DP destination policy: `dp.allowCidrs` (private ranges members may reach; metadata, link-local, unspecified and multicast are never allowed), `dp.allowHosts` (optional exact or `*.suffix` names), and `dp.approvedPins` (`"host:port": "sha256//<SPKI>"` for DPs with a self-signed or private-CA certificate; a CA-valid certificate is pinned automatically at entry time). The Gateway revalidates the destination at admission and the Playwright relay dials that exact numeric address, preserving the original HTTPS origin for SNI, Host and pin verification. Enforce the operator's destination policy independently in the Gateway host egress firewall and verify it on the deployment host.
+
+For host qualification, verify the effective rules for the Gateway service identity and its browser children. Check an approved DP, a denied private range and a name that resolves to both approved and denied fixture addresses. Check that TLS still rejects an unauthorized key at an approved address. Use controlled test destinations to verify denial of direct browser egress and preserve access to the required listener and resolver. Record the service identity, policy revision and observed results. Deployment-host enforcement is NOT_RUN.
+
+For additional reviewed browser pages, the operator may provision `reviewedBrowserReads` in the private roster. Each entry names an `id`, exact `origin`, `pin`, `build_sha256` and `reads` with exact `method`, `path` and browser `destination`. Include only independently checked GET or HEAD contracts with a verified read effect. The member opens **Review browser reads** after native sign-in and can approve or revoke a contract for the active binding. Approval expires with the binding and is cleared on OAuth adoption. An independently verified ordinary family can be declared with `activation: ordinary` and a whole `{uuid}` path segment. Add `query: native_cust_id` only for a verified ordinary background GET using the signed-in native tenant's single `cust_id`. Record route, request destination, native build, scope/role proof, response data class and absent write effect for every provisioned family. An anonymous build probe can match the candidate build and capture boot categories. Authenticated dependencies, response data and native effects still need authorized evidence before provisioning. A roster without `reviewedBrowserReads` keeps the baseline DP policy. The launcher snapshots read contracts at startup. Roster reload updates membership.
+
+Member flow: connect from the assistant, use trusted team sign-in and the validated DP address/account, consent, follow the same-tab native sign-in viewer, complete normal DP login/MFA and explicitly Return control. The gateway verifies native identity before issuing the grant. The DP password is entered only on the actual DP login view. The reported pre-login loader failure at `a1a9310` remains open. Credential-free probes reached actionable fields in the later candidate. Qualify G01–G05 before a new formal acceptance login. Normal boot and rendering need no DP page-resource inventory. The network and effect rules still govern requests. On valid same-member/same-DP reauthorization the candidate can adopt the verified live binding without unnecessary native login. The native session lifetime is independent of MCP transport and OAuth grant expiry. The native session closes on explicit logout, actual native expiry, 30 minutes of inactivity, security revocation, member removal or service stop. Background polling does not extend idle time. Explicit client revoke/retry semantics require owner review. Ten pending or active bindings exhaust capacity. Admission refuses the next request without evicting a member. See [ROADMAP](../docs/ROADMAP.md) and [Viewer Research](../docs/VIEWER_RESEARCH.md).
 
 ## Dedicated development ingress candidate
 
@@ -49,34 +65,7 @@ availability at startup. Do not install this configuration or reload any
 live ingress merely because preflight passes. No production deployment
 or authentication setting change is authorized by this example.
 
-## Prepare the server-side development runtime
-
-From a dedicated, non-root Linux x64 build checkout:
-
-```sh
-bash deploy/prepare-runtime.sh --offline
-# Optional backend-only build and smoke when Electron cannot run on this host.
-bash deploy/prepare-runtime.sh --offline --build-only
-```
-
-The optional offline mode requires previously cached locked dependencies
-and the pinned Electron runtime. Without that flag, preparation can fetch
-the pinned archive and dependency packages. The script reuses the existing
-Electron version/archive checks, installs the locked server SDK dependencies
-with lifecycle scripts disabled, and builds the fixed Rust execution binary
-with Cargo's locked dependency graph and optimized release profile. The build
-places the executable at `poc/rust-core/target/release/native_execution`
-and exercises the inherited-stream protocol with an anonymous local fixture.
-The example configurations select this artifact via `"rustProfile":"release"`.
-Existing configurations without `rustProfile` continue to select the debug
-artifact. Preflight reports the selected profile, and a missing optimized
-binary causes startup to fail for that profile.
-
-Use a dedicated build checkout. Preparation uses the pinned Electron cache and
-the locked server dependencies in that checkout. The checkout is the private
-Linux candidate layout. Preparation starts no listener and requires no
-end-user installation. Distribution packaging and product acceptance remain
-separate gates.
+Legacy Electron preparation is retained only in [historical documentation](https://github.com/isoc-labs/stellar-cyber-isoc-mcp/blob/07dc01ed3faf322c3dd4d5f62d7fce57b996f480/deploy/README.md) and legacy fixture code. Use the direct Playwright preparation above for current service; do not install or start the retired runtime for this roadmap.
 
 ## Running transport health and shutdown
 
@@ -146,3 +135,8 @@ The private read observation batch also exercises this operation with a fixed
 15-minute window, 20-row limit, zero offset and minimum score 70. It records
 only the outcome category; an empty result is not proof of filter correctness.
 All fourteen candidates remain subject to authenticated product acceptance.
+
+
+### Dev maintenance evidence
+
+On versions whose startup event includes `source_revision`, a local operator may send `SIGUSR2` to the central launcher after startup. The journal reports only aggregate native reservations, pending native preparation, MCP transports, pending allocations, disposing, quarantined and open sockets. Require all zero immediately before a dev restart. Never send this signal to older launchers without the handler. For those versions, inspect the dev unit's browser profile/process counts, established gateway connections and recent journal activity. An unconfirmed count blocks the restart. Verify the new process, the startup revision and the anonymous loopback probe before inviting a dev user to run the limited browser check.
