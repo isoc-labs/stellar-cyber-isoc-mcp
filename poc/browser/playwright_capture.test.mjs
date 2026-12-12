@@ -143,3 +143,12 @@ test("a context running at a DPR other than 1 keeps the C0 preset path",async()=
  assert.equal(result.status,"OK");
  assert.equal(result.render.method,"C0");
 });
+
+test("an oversized full page reports the measured extent and tile limit before allocating a bitmap",async()=>{
+ const viewport={width:100,height:100};
+ const page={viewportSize:()=>viewport,evaluate:async fn=>fn.name==="layout"?
+   {width:100,height:2000,x:0,y:0}:undefined};
+ assert.deepEqual(await renderOriginalPng(page,{kind:"full_page"},{dpr:1,stillCurrent:async()=>true}),{
+   status:"CAPTURE_LIMIT",data:{width_pixels:100,height_pixels:2000,pixels:200000,max_tiles:12}
+ });
+});

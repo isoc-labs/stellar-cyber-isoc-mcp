@@ -50,6 +50,7 @@ function readRange(path,buffer,start=0){
 export function createSessionArtifacts({origin,verify,evictDelivered=false,validateDownload=()=>false,spool=null,limits=fileLimits}){
   const entries=new Map();
   const expired=new Map();
+  let accessOrder=0;
   let closed=false,total=0,fileBytes=0,fileItems=0,reading=false,generation=0;
   function remove(id,expiredAt){
     const entry=entries.get(id);
@@ -110,9 +111,11 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
     const fields=captures.map(capture=>captureFields(capture,scope,safeRender,{...safeSource,...browserSettings}));
     if(fields.some(value=>!value))return {status:"INVALID_CAPTURE"};
     const bytes=captures.reduce((sum,capture)=>sum+capture.bytes.length,0);
-    if(!reserveMemory(captures.length,bytes))return {status:"ARTIFACT_LIMIT"};
+    const evicted=reserveMemory(captures.length,bytes);
+    if(!evicted)return {status:"ARTIFACT_LIMIT"};
     const stored=captures.map((capture,index)=>saveMemory(capture.bytes,"capture",fields[index]).data);
-    return {status:"OK",data:stored.length===1?stored[0]:{render:safeRender,...browserSettings,tiles:stored}};
+    const data=stored.length===1?stored[0]:{render:safeRender,...browserSettings,tiles:stored};
+    return {status:"OK",data:evicted.length?{...data,evicted_artifact_ids:evicted}:data};
   }
   function store(png,surface,expected,render,tile,source,browserSettings){
     return storeCaptures([{bytes:png,expected,tile}],surface,render,source,browserSettings);
@@ -176,7 +179,8 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
     for(const [id,entry] of entries){
       if(entry.data&&entry.expiresAt<=now)remove(id,entry.expiresAt);
     }
-    const memory=[...entries].filter(([,entry])=>entry.data);
+    const memory=[...entries].filter(([,entry])=>entry.data)
+      .sort(([,left],[,right])=>left.lastAccess-right.lastAccess);
     let remaining=total;
     const evictions=[];
     for(const [id,entry] of memory){
@@ -187,7 +191,7 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
     }
     if(memory.length-evictions.length+count>maxItems||remaining+bytes>maxStoredBytes)return false;
     for(const id of evictions)remove(id,now);
-    return true;
+    return evictions;
   }
   function save(bytes,kind,fields){
     return reserveMemory(1,bytes.length)?saveMemory(bytes,kind,fields):{status:"ARTIFACT_LIMIT"};
@@ -195,7 +199,7 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
   function saveMemory(bytes,kind,fields){
     const id=randomUUID(),capturedAt=Date.now();
     const data=Buffer.from(bytes);
-    const entry={id,kind,data,created:capturedAt,delivered:false,ranges:[],
+    const entry={id,kind,data,created:capturedAt,lastAccess:++accessOrder,delivered:false,ranges:[],
       metadata:{id,uri:"isoc-artifact://"+kind+"/"+id,...fields,bytes:data.length,
         sha256:createHash("sha256").update(data).digest("hex"),captured_at:fields.captured_at??new Date(capturedAt).toISOString()}};
     refresh(entry,capturedAt);
@@ -282,7 +286,10 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
         else recordDelivery(entry,start,bytes.length);
         return result;
       }
-      if(offset===undefined||Number.isSafeInteger(offset)&&offset>=0&&offset<entry.data.length)refresh(entry,Date.now());
+      if(offset===undefined||Number.isSafeInteger(offset)&&offset>=0&&offset<entry.data.length){
+        entry.lastAccess=++accessOrder;
+        refresh(entry,Date.now());
+      }
       const result={status:"OK",data:{metadata:entry.metadata,bytes:Buffer.from(entry.data)}};
       if(evictDelivered){
         if(deferDelivery){

@@ -39,19 +39,21 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    if(!registry||!site.profile?.site_id)return;
    siteOwners.set(site,{member,id:site.id,workspace,
      ending:()=>site.memberWideEnd,
+     quarantined:()=>site.quarantined===true,
      signingIn:()=>site.savingLogin||!site.handoff&&["pending","human_login","verifying"].includes(site.phase),
      open:()=>site.phase==="ai"||site.handoff&&["human_login","verifying"].includes(site.phase),
      invalidateRestore:()=>{site.loadedState=null;},
+     refreshSaved:()=>site.phase==="ai"?snapshot(site,"peer_expiry"):false,
      evictable:()=>site.phase==="ai"&&!site.savingLogin&&!site.evicting&&!site.operations.size,
      lastUsed:()=>site.lastUsed,
      evict:()=>evictSite(site),
-     close:reason=>closeSite(site,reason)});
+     close:(reason,cause)=>closeSite(site,reason,cause)});
  }
  function capacityPeers(){
    if(!siteCapacity)return null;
    const all=[...siteOwners.values()];
    const own=all.filter(claim=>claim.workspace===workspace);
-   return own.length>=capacity?own:all.length>=siteCapacity.limit?all:null;
+   return own.length>=capacity?own:all.length+(siteCapacity.lingering??0)>=siteCapacity.limit?all:null;
  }
  async function evictSite(site){
    if(site.phase!=="ai"||site.evicting||site.operations.size)return false;
@@ -118,7 +120,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
      });
      if(!saved)return false;
      site.digest=digest;
-     if(trigger!=="periodic"){
+     if(["idle","close","handback"].includes(trigger)){
        note(site,trigger==="idle"?"SAVED_IDLE":trigger==="handback"?"SAVED_HANDBACK":"SAVED_CLOSE");
        // Read after the save so that it can never hold the save back. A reading that fails adds nothing.
        let usage=null;
@@ -223,7 +225,8 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    return site;
  }
  const status=site=>({site_id:site.id,origin:site.profile?.origin??null,phase:site.phase,
-   state:site.phase==="ai"?"ready":site.reason??site.phase,
+   state:site.phase==="ai"?(site.listPages&&pages(site).size===0?"unavailable":"ready"):site.reason??site.phase,
+   ...(site.quarantined?{reason:"CLEANUP_INCOMPLETE"}:{}),
    ...site.browserSettings,
    page_ids:site.phase==="ai"&&!suspended?[...pages(site).keys()]:[]});
  function sweep(){for(const [id,entry] of retired)if(entry.expires<=now())retired.delete(id);}
@@ -241,8 +244,9 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
      if(reason==="closed_error"&&!site.cleanup&&!site.authRequired)loginReasons.set(site.id,cause??"CLOSED_ERROR");
    }
    // Replacement can retire the browser route while the registered sign-in remains reusable.
-   const drop=site.profile?.site_id&&discardsState(reason)&&cause!=="replacement";
-   if(reason==="closed_logout"||reason==="closed_revoked"&&cause!=="replacement"&&cause!=="native_revoked")site.memberWideEnd=true;
+   if(upstreamEnd(cause)||reason==="closed_logout"||reason==="closed_revoked"&&cause!=="replacement"&&cause!=="native_revoked")site.memberWideEnd=true;
+   const drop=site.profile?.site_id&&discardsState(reason)&&cause!=="replacement"&&
+     (site.memberWideEnd||!peerOpen(site.id));
    const deletion=drop?discard(site):null;
    if(site.cleanup)return deletion?Promise.all([site.cleanup,deletion]).then(results=>results.every(Boolean)):site.cleanup;
    // A failure end carries the failing step as a fixed word (never error text); capacity and request TTL are outcomes of their own.
@@ -254,24 +258,13 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    site.phase="closing";
    site.request=null;
    delete site.loginUrl;
+   site.viewerReady?.resolve();
    clearTimeout(site.timer);
    clearInterval(site.periodic);
    site.pages.clear();
-   // Set the cleanup promise before aborting. A binding can report its end during abort.
-   site.cleanup=Promise.resolve().then(async()=>{
-     if(save)await Promise.allSettled([...site.operations]);
-     const preserved=save&&await snapshot(site,"close");
-     const deleted=await deletion;
-     let binding;
-     try{binding=await site.binding;}
-     catch(e){if(e?.code==="NATIVE_CLEANUP_INCOMPLETE")return false;}
-     if(binding)try{
-       // An explicit close must not log out upstream if the final save failed.
-       if((preserved||cause==="capacity"&&store||save&&reason==="closed_by_request")&&!site.discardState)
-         binding.preserveSession?.();
-       if(site.dispose)await site.dispose(binding);
-       else await binding.dispose();
-     }catch{return false;}
+   // lingering: the cleanup has not finished, so the browser may still run. Its place stays counted until it does.
+   const retire=(lingering=false)=>{
+     if(sites.get(site.id)!==site)return;
      site.phase="closed";
      sites.delete(site.id);
      siteOwners.delete(site);
@@ -281,9 +274,55 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
        if(retired.size>=capacity*4)retired.delete(retired.keys().next().value);
        retired.set(site.id,{status:status(site),expires:now()+closedTtlMs});
      }
-     if(site.secondary)release();
+     if(lingering){
+       if(siteCapacity)siteCapacity.lingering=(siteCapacity.lingering??0)+1;
+       void site.cleanup.then(()=>{},()=>{}).then(()=>{
+         if(siteCapacity)siteCapacity.lingering--;
+         if(site.secondary)release();
+       });
+     }else if(site.secondary)release();
+   };
+   const quarantine=()=>{
+     site.quarantined=true;
+     note(site,"CLEANUP_INCOMPLETE");
+     return false;
+   };
+   // Set the cleanup promise before aborting. A binding can report its end during abort.
+   site.cleanup=Promise.resolve().then(async()=>{
+     if(save)await Promise.allSettled([...site.operations]);
+     const preserved=save&&await snapshot(site,"close");
+     const deleted=await deletion;
+     if(!drop&&site.preservePeer&&(reason==="closed_expired"||cause==="native_revoked")){
+       // A saved record can still carry the ending holder's shorter native deadline.
+       await Promise.all(claims(site.id).filter(claim=>claim.workspace!==workspace).map(claim=>claim.refreshSaved()));
+     }
+     let binding;
+     try{binding=await site.binding;}
+     catch(e){if(e?.code==="NATIVE_CLEANUP_INCOMPLETE")return quarantine();}
+     if(binding)try{
+       // An explicit close must not log out upstream if the final save failed.
+       if((preserved||cause==="capacity"&&store||save&&reason==="closed_by_request")&&!site.discardState)
+         binding.preserveSession?.();
+       if(site.dispose)await site.dispose(binding);
+       else await binding.dispose();
+     }catch{return quarantine();}
+     retire();
      return deleted!==false;
    });
+   void site.cleanup.then(()=>{site.cleanupSettled=true;},()=>{site.cleanupSettled=true;});
+   if(siteOwners.has(site)){
+     // A failed or stalled disposal cannot hold the registered site's claim forever.
+     const disposed=Promise.withResolvers();
+     void site.cleanup.then(clean=>{if(!site.quarantined)disposed.resolve(clean);},quarantine);
+     void waitCleanup(disposed.promise).then(result=>{
+       if(result!==true&&sites.get(site.id)===site){
+         site.quarantined=true;
+         note(site,"CLEANUP_INCOMPLETE","CLEANUP_TIMEOUT");
+         site.controller.abort();
+         retire(!site.cleanupSettled);
+       }
+     });
+   }
    if(!save&&cause!=="capacity")site.controller.abort();
    else void site.cleanup.finally(()=>site.controller.abort());
    if(![...sites.values()].some(candidate=>candidate.phase==="ai"))onNoReady();
@@ -333,19 +372,28 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    delete site.loginUrl;
    site.profile=Object.freeze({...profile});
    site.phase="human_login";
+   site.viewerReady=Promise.withResolvers();
    site.binding=Promise.resolve().then(async()=>{
      const saved=loadedState===undefined?await loadSnapshot(site):loadedState;
      if(site.controller.signal.aborted)return null;
      return prepare({profile:site.profile,signal:site.controller.signal,onEnded:reason=>void nativeEnded(site,reason),
-       ...bindingOptions(site,saved),onViewer:url=>{if(site.phase==="human_login")site.loginUrl=url;},verify:handBack=>result.verify(handBack)});
+       ...bindingOptions(site,saved),onViewer:(url,signal)=>{
+         if(site.phase!=="human_login"||site.controller.signal.aborted||signal?.aborted)return;
+         site.loginUrl=url;
+         site.viewerSignal=signal;
+         site.viewerReady.resolve();
+       },verify:handBack=>result.verify(handBack)});
    });
    site.restoration=site.binding.then(binding=>{
      site.browserSettings=binding?.browserSettings;
      return site.restored?result.verify():undefined;
    },()=>{});
 
-   site.binding.catch(()=>void closeSite(site,undefined,"binding_failed"));
-   const result=Object.freeze({site_id:site.id,binding:site.binding,restoration:site.restoration,cancel:()=>closeSite(site,undefined,"cancelled"),verify:async(handBack=null)=>{
+   void site.binding.then(()=>site.viewerReady.resolve(),()=>{
+     site.viewerReady.resolve();
+     void closeSite(site,undefined,"binding_failed");
+   });
+   const result=Object.freeze({site_id:site.id,binding:site.binding,signal:site.controller.signal,restoration:site.restoration,cancel:()=>closeSite(site,undefined,"cancelled"),verify:async(handBack=null)=>{
      if(closed||site.phase!=="human_login")return false;
      site.phase="verifying";
      try{
@@ -375,26 +423,32 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
  function nativeEnded(site,reason){
    if(sites.get(site.id)!==site)return null;
    if(reason==="idle")site.idleCaptured=!!store;
+   if(upstreamEnd(reason)&&site.profile?.site_id&&!site.cleanup){
+     const holders=claims(site.id);
+     if(holders.length)return Promise.all(holders.map(claim=>claim.close("closed_expired",reason))).then(results=>results.every(Boolean));
+   }
    return closeSite(site,nativeSiteEndState(reason),upstreamEnd(reason)?reason:reason==="revoked"?"native_revoked":null);
  }
  const restoredAuthNote="Saved sign-in state was restored and no sign-in form appeared, but the application's acceptance is not confirmed. If the page shows a sign-in screen, call site_login with force.";
  function registeredStatus(record){
    const site=sites.get(record.site_id);
-   const detail=site&&authStatus(site.id);
-   const active=!!site&&!["pending","closing","closed"].includes(site.phase);
+   const detail=authStatus(record.site_id);
+   const unavailable=detail?.state==="unavailable";
+   const active=!!site&&!unavailable&&!["pending","closing","closed"].includes(site.phase);
    // Three separate facts. A hand-over of an already signed-in session keeps auth_state "ready"; it only moves control.
    const handoff=site?.handoff===true&&["human_login","verifying"].includes(site.phase);
-   const auth_state=detail?.state==="ready"||handoff?"ready":expired.has(record.site_id)?"expired":
+   const auth_state=unavailable?"unavailable":detail?.state==="ready"||handoff?"ready":expired.has(record.site_id)?"expired":
      detail&&["pending","human_login","verifying"].includes(detail.state)?"login_required":"none";
-   const session_state=active?"open":"none";
-   const control=site?.phase==="ai"?"ai":["human_login","verifying"].includes(site?.phase)?"human":"none";
+   const session_state=unavailable?"unavailable":active?"open":"none";
+   const control=unavailable?"none":site?.phase==="ai"?"ai":["human_login","verifying"].includes(site?.phase)?"human":"none";
    const {site_id,alias,origin,kind}=record;
    // "ready" for a restored session only means saved state loaded and no sign-in form appeared. It is not the application
    // accepting the session, so say which of the two the AI is relying on.
    const evidence=auth_state!=="ready"||!site?{}:site.restored===true?{auth_evidence:"restored_unverified",auth_note:restoredAuthNote}:
      {auth_evidence:"signed_in_by_user"};
    return {site_id,alias,origin,kind,auth_state,session_state,control,active,state:auth_state,...evidence,...site?.browserSettings,page_ids:detail?.page_ids??[],
-     ...(detail?.login_url?{login_url:detail.login_url}:{})};
+     ...(detail?.login_url?{login_url:detail.login_url}:{}),
+     ...(claims(site_id).some(claim=>claim.quarantined())||detail?.reason==="CLEANUP_INCOMPLETE"?{reason:"CLEANUP_INCOMPLETE"}:{})};
  }
  function registeredList(){return registry.list(member).map(registeredStatus);}
  function occupiedSites(){
@@ -409,7 +463,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    const records=registry.list(member);
    return records.length===1?{status:"OK",site:records[0]}:{status:"SITE_REQUIRED"};
  }
- async function activateSite(id,reason,evict=true){
+ async function activateSite(id,reason,evict=true,{viewer=false}={}){
    if(closed||suspended)return {status:"AUTH_REQUIRED"};
    if(registry.changing(member,id))return {status:"SITE_BUSY",site_id:id};
    const record=registry.select(member,id).site;
@@ -420,6 +474,16 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    if((!site||reason&&site.phase==="ai")&&loginInProgress(id))return loginBusy(id);
    const dropSaved=reason==="expired"||reason==="redo";
    if(site){
+     if(viewer&&site.phase==="human_login"){
+       if(!site.loginUrl&&site.viewerReady)await site.viewerReady.promise;
+       if(closed||suspended||isRevoking()||registry.changing(member,id)||
+          registry.select(member,id).site?.origin!==record.origin)return {status:"SITE_UNAVAILABLE"};
+       if(site.phase==="human_login"&&(!site.loginUrl||site.viewerSignal?.aborted)){
+         if(!await waitCleanup(closeSite(site,undefined,"viewer_unavailable")))return {status:"OUTCOME_UNKNOWN",site_id:id};
+         return activateSite(id,undefined,evict,{viewer});
+       }
+       if(sites.get(id)!==site||site.phase==="closing")return {status:"VIEWER_UNAVAILABLE",site_id:id};
+     }
      if(site.phase==="closing")return await waitCleanup(site.cleanup)?activateSite(id,reason):{status:"OUTCOME_UNKNOWN",site_id:id};
      if(reason&&site.phase==="ai"){
        const auth=await reauthenticate(id,{loginReason:requestedReason,dropSaved});
@@ -524,8 +588,8 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
      return {status:"BROWSER_UNAVAILABLE"};
    }
  }
- function activate(id,reason){
-   const task=activating.then(()=>activateSite(id,reason));
+ function activate(id,reason,options){
+   const task=activating.then(()=>activateSite(id,reason,true,options));
    activating=task.catch(()=>{});
    return task;
  }
@@ -569,7 +633,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    const site=sites.get(id);
    if(!site)return retired.get(id)?.status??null;
    const state=status(site);
-   return {...state,...(site.loginUrl?{login_url:site.loginUrl}:{}),
+   return {...state,...(site.loginUrl&&!site.viewerSignal?.aborted?{login_url:site.loginUrl}:{}),
      ...(site.phase==="ai"&&state.page_ids.length===0&&site.recoverablePages?.().length?
        {browser_control_available:false,action:"NAVIGATE_TO_APPROVED_SITE"}:{})};
  }
@@ -579,6 +643,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    if(!handoff&&loginInProgress(id))return loginBusy(id);
    site.phase="human_login";
    site.handoff=handoff;
+   delete site.viewerSignal;
    const generation=++site.generation;
    const current=phase=>!closed&&!suspended&&site.generation===generation&&site.phase===phase;
    try{
@@ -613,7 +678,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
        }catch{}
        if(current("verifying"))void closeSite(site,undefined,"reauth_handback_failed");
        return false;
-     });
+     },signal=>{if(current("human_login"))site.viewerSignal=signal;});
      if(current("human_login")){
        const target=new URL(link);
        if(target.origin!==new URL(resource).origin||!/^\/native-login\/[a-f0-9-]{36}\/$/u.test(target.pathname)||target.search||target.hash||target.username||target.password)
@@ -692,7 +757,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
    return target?{...route,page:target.id,ui:target.ui,recovering:true}:null;
  }
  function closeRegisteredSite(id,reason="closed_revoked"){
-   if(registry.select(member,id).site?.site_id!==id&&!registry.changing(member,id))return true;
+   if(!sites.has(id)&&!claims(id).length&&registry.select(member,id).site?.site_id!==id&&!registry.changing(member,id))return true;
    const wide=reason==="closed_logout"||reason==="closed_revoked";
    const close=()=>{
      expired.delete(id);
@@ -772,7 +837,6 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
      return result;
    },
    close:closeRegisteredSite,
-   viewer:(id,url)=>{const site=sites.get(id);if(site?.phase==="human_login")site.loginUrl=url;},
    ticket:(confirmedMember,request)=>pendingSite(confirmedMember,request)?.profile})}:{}),
    hasRequest:(member,request)=>pendingSite(member,request)!==null,
    declineRequest:(member,request)=>{
@@ -798,7 +862,7 @@ export function createBrowserWorkspace({owner,member,resource,capacity=3,request
      reason==="closed_logout"&&site.profile?.site_id?closeRegisteredSite(site.id,reason):closeSite(site,reason):null,
    closeSite:(id,reason)=>{
      sweep();
-     if(registry&&reason==="closed_logout"&&registry.select(member,id).site?.site_id===id)return closeRegisteredSite(id,reason);
+     if(registry&&reason==="closed_logout"&&(sites.has(id)||claims(id).length||registry.select(member,id).site?.site_id===id))return closeRegisteredSite(id,reason);
      return sites.has(id)?closeSite(sites.get(id),reason):
        store&&["closed_logout","closed_revoked"].includes(reason)&&registry.select(member,id).site?.site_id===id?
          discard({id}):retired.has(id)?Promise.resolve(true):null;

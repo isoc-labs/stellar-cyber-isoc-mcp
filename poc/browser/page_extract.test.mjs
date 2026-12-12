@@ -128,3 +128,16 @@ test("rows of a table that contains form controls never include their values", a
   assert.equal(result.rows[0].cells[0],"plain");
  });
 });
+
+test("C22 aligned virtual grid panes share logical rows and headers",async()=>{
+ const pane=(label,column,values)=>`<div role="grid" aria-rowcount="100" style="overflow:auto;height:100px">
+ <div role="row" aria-rowindex="1" style="height:24px"><div role="columnheader" aria-colindex="${column}">${label}</div></div>
+ ${values.map((value,i)=>`<div role="row" aria-rowindex="${i+40}" style="height:24px"><div role="gridcell" aria-colindex="${column}">${value}</div></div>`).join("")}</div>`;
+ await withPage(`<div style="display:flex">${pane("ID",1,["39","40"])}${pane("Title",2,["Alpha","Beta"])}</div>`,async page=>{
+  const result=await extractRows(page);
+  assert.deepEqual(result.columns,["ID","Title"]);
+  assert.deepEqual(result.rows.map(row=>row.cells),[["39","Alpha"],["40","Beta"]]);
+  assert.equal(result.rendered_rows,2);
+  assert.equal(result.virtualized,true);
+ });
+});

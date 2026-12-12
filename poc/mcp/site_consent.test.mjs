@@ -113,3 +113,36 @@ test("UB14 a retained profile still matches when DNS rotates the order of the ap
   assert.equal(script.length,0);
  }finally{await channel.close();}
 });
+
+test("a registered direct link activates its own workspace and publishes only to the ticket holder",async()=>{
+ const {createSiteConsent}=await import("./site_consent.mjs");
+ const origin="https://gateway.example.test";
+ const id="12345678-1111-2222-3333-1234567890ab";
+ const workspace="12345678-aaaa-bbbb-cccc-1234567890ab";
+ const ticket="12345678-2222-3333-4444-1234567890ab";
+ const viewer=origin+"/native-login/12345678-bbbb-cccc-dddd-1234567890ab/";
+ const record={site_id:id,alias:"Fixture",origin:"https://fixture.example"};
+ const owners={first:null,holder:null};
+ let activatedScope;
+ const router=createSiteConsent({origin,session:()=>({member:"member",key:"member-session"}),
+   page:()=>assert.fail("expected a redirect"),escape:value=>value,
+   registry:{select:()=>({site:record}),prepare:()=>record},
+   sites:{
+     has:()=>true,ticket:()=>record,
+     activate:(_member,_id,scope)=>{
+       activatedScope=scope;
+       return {status:"OK",login_url:origin+"/native-login/site-add?request="+ticket};
+     },
+     viewer:(_member,_id,url)=>{owners.first=url;},
+     begin:(_member,_ticket,_record,prepare)=>({
+       binding:prepare({onViewer:url=>{owners.holder=url;}}),restoration:Promise.resolve(false)
+     })
+   },prepare:({onViewer})=>{onViewer(viewer);return {};}
+ });
+ const endpoint=router.stack.find(layer=>layer.route?.methods.get).route.stack[0].handle;
+ let result;
+ await endpoint({query:{site_id:id,workspace}},{redirect:(status,location)=>{result={status,location};}});
+ assert.deepEqual(result,{status:303,location:viewer});
+ assert.deepEqual(owners,{first:null,holder:viewer});
+ assert.equal(activatedScope,workspace);
+});

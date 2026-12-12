@@ -336,8 +336,10 @@ test("typed browser batches preflight all steps, keep one browser reservation an
    assert.ok(page.url().endsWith("/case-1"));
    const waiting=ui.batch({steps:[{...ready,args:{...ready.args,wait_ms:200,witnesses:[{role:"heading",name:"Missing"}]}},
      {op:"navigate",args:{surface:"page",path:"/dashboards"}}]});
-   assert.deepEqual(await ui.snapshot(),{status:"BROWSER_BUSY"});
+   // A read during a batch waits for it (bounded by the operation timeout) instead of failing at once.
+   const during=ui.snapshot();
    const partial=await waiting;
+   assert.equal((await during).status,"OK");
    assert.deepEqual([partial.data.complete,partial.data.stopped_at,partial.data.stop_reason],[false,0,"PARTIAL"]);
    assert.ok(page.url().endsWith("/case-1"));
    authorized=false;
@@ -532,7 +534,7 @@ test("T05 mixed credential canaries stay out of semantics, inspection, extractio
    assert.equal(output.some(result=>result?.text?.includes("Report details")),true);
    const ready=await ui.ready({target:{surface:"page"},witnesses:[{role:"button",name:"Refreshed"}],wait_ms:1500});
    output.push(ready);
-   assert.equal(ready.data?.state,"READY");
+   assert.equal(ready.data?.state,"READY",JSON.stringify(ready));
    const filter=observed.data.items.find(item=>item.name==="Filter");
    const filled=await ui.act_ref({kind:"fill",revision:observed.data.revision,ref:filter.ref,text:"updated filter"});
    output.push(filled);
@@ -1378,7 +1380,7 @@ test("filling a rich-text field (contenteditable, as in webmail bodies) with dou
    await page.getByRole("textbox",{name:"Message body"}).evaluate(node=>{node.addEventListener("input",()=>{node.textContent="rewritten by the page";});});
    const rewritten=await ui.act_ref({kind:"fill",revision:observed.data.revision,ref:field.ref,text:"expected text"});
    assert.equal(rewritten.status,"OUTCOME_UNVERIFIED");
-   assert.deepEqual(rewritten.data.outcome_facts,{value_confirmed:false,field_kind:"rich_text",field_state:"changed"},"the facts name the field kind and state and never its content");
+   assert.deepEqual(rewritten.data.outcome_facts,{value_confirmed:false,field_kind:"rich_text",field_state:"changed",dispatched:true},"the facts name the field kind and state and never its content");
  }finally{await browser.close();}
 });
 
@@ -1411,7 +1413,7 @@ test("a recipient-style combobox that turns the typed text into a chip stays unv
    assert.ok(field,"the combobox is observed: "+JSON.stringify(observed.data.items.map(item=>[item.role,item.name])));
    const result=await ui.act_ref({kind:"fill",revision:observed.data.revision,ref:field.ref,text:"person@example.test"});
    assert.equal(result.status,"OUTCOME_UNVERIFIED",JSON.stringify(result));
-   assert.deepEqual(result.data.outcome_facts,{value_confirmed:false,field_kind:"form_field",field_state:"emptied"});
+   assert.deepEqual(result.data.outcome_facts,{value_confirmed:false,field_kind:"form_field",field_state:"emptied",dispatched:true});
    assert.equal(await page.locator(".chip").count(),1,"the page did turn it into exactly one chip: nothing was typed twice");
    assert.equal(JSON.stringify(result).includes("person@example.test"),false,"the address is not echoed in the facts");
  }finally{await browser.close();}

@@ -45,8 +45,10 @@ function paintAfterScroll(){
 }
 
 const inside=(rect,bounds)=>rect.x+rect.width<=bounds.width&&rect.y+rect.height<=bounds.height;
-const fits=(size,dpr)=>size&&size.width>=1&&size.height>=1&&Math.ceil(size.width*dpr)<=3840&&
- Math.ceil(size.height*dpr)<=3840&&Math.ceil(size.width*dpr)*Math.ceil(size.height*dpr)<=3840*2160;
+// One tile's limits, reported to the client with the refusal so the two cannot drift.
+const maxPlanTiles=12,maxTileEdgePixels=3840,maxTilePixels=3840*2160;
+const fits=(size,dpr)=>size&&size.width>=1&&size.height>=1&&Math.ceil(size.width*dpr)<=maxTileEdgePixels&&
+ Math.ceil(size.height*dpr)<=maxTileEdgePixels&&Math.ceil(size.width*dpr)*Math.ceil(size.height*dpr)<=maxTilePixels;
 
 function tileOffsets(length,size,overlap,max){
  const offsets=[0];
@@ -63,7 +65,7 @@ function tileOffsets(length,size,overlap,max){
 
 // Row-major CSS clips. Small scrollports use zero overlap when the requested
 // overlap would leave no forward step.
-export function planTiles({document,viewport,overlap=tileOverlap,max=12}){
+export function planTiles({document,viewport,overlap=tileOverlap,max=maxPlanTiles}){
  if(![document.width,document.height,viewport.width,viewport.height,max].every(n=>position(n)&&n>0)||
     !position(overlap))return {status:"CAPTURE_LIMIT"};
  const columns=tileOffsets(document.width,viewport.width,overlap,max);
@@ -193,9 +195,11 @@ async function captureTiles(page,rect,viewport,{target,options,dpr,stillCurrent}
  try{
    const size=scroll?await scroll.evaluate(state=>state.size):viewport;
    const plan=planTiles({document:rect,viewport:size});
-   if(!Array.isArray(plan))return plan;
-   if(plan.length>captureArtifactLimits.maxItems)return {status:"ARTIFACT_LIMIT"};
-   if(plan.some(tile=>!fits(tile,dpr)))return {status:"CAPTURE_LIMIT"};
+   const width_pixels=Math.ceil(rect.width*dpr),height_pixels=Math.ceil(rect.height*dpr);
+   const dimensions={width_pixels,height_pixels,pixels:width_pixels*height_pixels};
+   if(!Array.isArray(plan))return {...plan,data:{...dimensions,max_tiles:maxPlanTiles}};
+   if(plan.length>captureArtifactLimits.maxItems)return {status:"ARTIFACT_LIMIT",data:{...dimensions,tiles:plan.length,max_tiles:captureArtifactLimits.maxItems}};
+   if(plan.some(tile=>!fits(tile,dpr)))return {status:"CAPTURE_LIMIT",data:{...dimensions,max_tile_dimension_pixels:maxTileEdgePixels,max_tile_pixels:maxTilePixels}};
    const render=renderMetadata(viewport,dpr,"scroll_clip");
    const deadline=performance.now()+options.timeout;
    const columns=plan.filter(tile=>tile.y===0).length;
@@ -218,7 +222,8 @@ async function captureTiles(page,rect,viewport,{target,options,dpr,stillCurrent}
      if(!await stillCurrent())return {status:"FORBIDDEN"};
      totalBytes+=bytes.length;
      if(bytes.length>captureArtifactLimits.maxBytes||totalBytes>captureArtifactLimits.maxStoredBytes)
-       return {status:"ARTIFACT_LIMIT"};
+       return {status:"ARTIFACT_LIMIT",data:{...dimensions,tile_bytes:bytes.length,total_bytes:totalBytes,
+         max_tile_bytes:captureArtifactLimits.maxBytes,max_total_bytes:captureArtifactLimits.maxStoredBytes}};
      captures.push({bytes,expected:{width:tile.width,height:tile.height},
        tile:tileMetadata(tile,plan,rect,columns)});
    }

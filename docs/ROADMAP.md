@@ -10,6 +10,8 @@ Authority: the only execution order and exit conditions. Scope is PROJECT_CHARTE
 | C17 | 2026-12-12 | Address ChatGPT L3 findings for original link downloads, enlarged image observation, table rows, readiness and point diagnostics, and native hand-back. Verify Chromium fixtures in the integration tree and confirm on a fresh L3 candidate. |
 | C19 | 2026-12-12 | Give concurrent connections independent registered site sessions with shared encrypted sign-in, single-login admission, and member-and-site-wide logout and revocation. Verify with the Chromium fixture and simultaneous ChatGPT and Claude sessions. |
 | C20 | 2026-12-12 | Let one OAuth connection hold several concurrent MCP sessions (bounded, default 8) on one browser binding instead of superseding the earlier session, so a client that opens a few sessions at once no longer gets "Session terminated". Evict only idle sessions at the bound; end the binding with the last session. Verify with ChatGPT GUI menu navigation on dev. |
+| C21 | 2026-12-12 | Repair direct sign-in recovery, connection-local page routing, browser read contention and compact projection. Correct final-chunk and point diagnostics, shared state cleanup, and capture retention and limits. Qualify on the Chromium fixture and then repeat the affected ChatGPT and Claude flows. |
+| C22 | 2026-12-12 | Verify SPA and link outcomes, distinguish document/rendering/app/task readiness, expose revealed controls and select options, and merge split grid rows. Confirm Chromium fixtures in the integration tree and recheck the merged ChatGPT and Claude findings. |
 
 ## O-12 — Direct Native RDP replacement (owner decision 2026-12-12)
 

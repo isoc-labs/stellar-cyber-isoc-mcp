@@ -143,3 +143,101 @@ test("H02 after the DOM is replaced every fill and click lands on the new contro
   assert.equal(passed,20);
  });
 });
+
+test("C22 delayed SPA link activation proves the destination without repeating the click",async()=>{
+ await withPage("/quiet",async({page,ui})=>{
+  await page.evaluate(()=>{
+   const link=document.createElement("a");
+   link.href="/delayed#result";
+   link.textContent="Open results";
+   document.body.append(link);
+   link.onclick=event=>{
+    event.preventDefault();
+    link.dataset.clicks=String(Number(link.dataset.clicks??0)+1);
+    requestAnimationFrame(()=>history.pushState({}, "", link.href));
+   };
+  });
+  const observed=await ui.observe({view:"interactive"});
+  const result=await ui.act_ref(request(observed,item(observed,"Open results"),"click"));
+  assert.equal(result.status,"OK");
+  assert.ok(["destination_reached","content_ready"].includes(result.data.outcome_detail));
+  assert.ok(result.data.phase_ms.url_change>=0);
+  assert.equal(await page.locator("a").getAttribute("data-clicks"),"1");
+ });
+});
+
+test("a link to the page already shown is not reported as reaching a destination",async()=>{
+ await withPage("/quiet",async({page,ui})=>{
+  await page.evaluate(()=>{
+   for(const [name,href] of [["Open menu","#"],["This page",location.pathname]]){
+    const link=document.createElement("a");
+    link.href=href;
+    link.textContent=name;
+    link.onclick=event=>{event.preventDefault();link.dataset.clicks=String(Number(link.dataset.clicks??0)+1);};
+    document.body.append(link);
+   }
+  });
+  for(const name of ["Open menu","This page"]){
+   const observed=await ui.observe({view:"interactive"});
+   const result=await ui.act_ref(request(observed,item(observed,name),"click"));
+   assert.notEqual(result.data?.outcome_detail,"destination_reached",name+": "+JSON.stringify(result));
+   assert.equal(await page.getByText(name,{exact:true}).getAttribute("data-clicks"),"1");
+  }
+ });
+});
+
+test("C22 readiness distinguishes document from pending application data",async()=>{
+ await withPage("/quiet",async({page,ui})=>{
+  let release;
+  const held=new Promise(resolve=>{release=resolve;});
+  await page.route("**/slow",async route=>{await held;await route.fulfill({body:"result"});});
+  const started=page.waitForRequest("**/slow");
+  await page.evaluate(()=>{
+   const progress=document.createElement("div");
+   progress.setAttribute("role","progressbar");
+   progress.textContent="Loading";
+   document.body.append(progress);
+   fetch("/slow").then(response=>response.text()).then(result=>{
+    progress.remove();
+    document.querySelector("h1").textContent=result;
+   });
+  });
+  try{
+   await started;
+   const input={target:{surface:"page"},witnesses:[{role:"heading",name:"Quiet"}],quiet_ms:0,wait_ms:0};
+   assert.equal((await ui.ready({...input,level:"document"})).data.reached_level,"document");
+   const loading=await ui.ready(input);
+   assert.notEqual(loading.data.state,"READY");
+   assert.ok(loading.data.pending.includes("app_requests"));
+  }finally{release();}
+  await page.getByRole("heading",{name:"result",exact:true}).waitFor();
+  const ready=await ui.ready({target:{surface:"page"},witnesses:[{role:"heading",name:"result"}],wait_ms:2000});
+  assert.equal(ready.data.reached_level,"task_semantic");
+ });
+});
+
+test("C22 expanded controls, normalized names and unnamed native select options",async()=>{
+ await withPage("/quiet",async({page,ui})=>{
+  await page.locator("body").evaluate(body=>body.insertAdjacentHTML("beforeend",
+   '<details><summary>More</summary><div style="overflow:auto;transform:translateX(1px)"><ul><li><a href="#catalog">\uE000 Catalog</a></li></ul></div></details>'+
+   '<div><span>Edition</span><select><option value="one">First</option><optgroup label="Unavailable" disabled><option value="two">Second</option></optgroup></select></div>'));
+  assert.equal((await ui.observe({view:"target",target:{role:"link",name:"Catalog"}})).status,"TARGET_NOT_FOUND");
+  await page.locator("summary").click();
+  await page.locator("details ul").evaluate(list=>list.insertAdjacentHTML("beforeend",
+   '<li><a href="#report"><span style="font-family: Generic Icons">expand_more</span> Open Report</a></li>'));
+  const interactive=await ui.observe({view:"interactive"});
+  assert.ok(item(interactive,"\uE000 Catalog"));
+  const target=await ui.observe({view:"target",target:{role:"link",name:"Catalog"}});
+  assert.equal(target.data.items[0].name,"\uE000 Catalog");
+  const ligature=await ui.observe({view:"target",target:{role:"link",name:"Open Report"}});
+  assert.equal(ligature.data.items[0].name,"expand_more Open Report");
+  assert.equal((await ui.observe({view:"target",target:{role:"link",name:"Open"}})).status,"TARGET_NOT_FOUND");
+  const select=await ui.observe({view:"target",target:{role:"combobox",name:"Edition"}});
+  assert.equal(select.status,"OK");
+  const inspected=await ui.inspect_ref({revision:select.data.revision,ref:select.data.items[0].ref});
+  assert.deepEqual(inspected.data.options,[
+   {value:"one",label:"First",selected:true,disabled:false},
+   {value:"two",label:"Second",selected:false,disabled:true}
+  ]);
+ });
+});

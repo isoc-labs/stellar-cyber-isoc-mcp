@@ -26,9 +26,10 @@ const restoreReasons=["expired","apply_failed","load_failed","sign_in_form","not
   "identity_unverified","identity_changed","recheck_unverified","recheck_changed","handback_error","handback_revoke_error","handback_identity_error",
   "handback_tabs_error","handback_activate_error"];
 const closeErrorReasons=["binding_failed","cancelled","binding_unsupported","handback_refused","readiness_unknown","verify_error",
-  "profile_unavailable","restore_not_ready","open_failed","adopt_not_ready","adopt_error","reauth_handback_failed","reauth_failed"];
+  "profile_unavailable","restore_not_ready","open_failed","adopt_not_ready","adopt_error","reauth_handback_failed","reauth_failed","viewer_unavailable"];
 const sessionStateReasons=new Map([
   ["NO_STATE",noStateReasons],["RESTORE_FAILED",restoreReasons],["CLOSED_ERROR",closeErrorReasons],
+  ["CLEANUP_INCOMPLETE",["CLEANUP_TIMEOUT"]],
   ["CLOSED_EXPIRED",["UPSTREAM_EXPIRED","UPSTREAM_SIGNED_OUT"]],["CLOSED_CAPACITY",["EVICTED"]],
   ["LOGIN_REQUIRED",[...noStateReasons,"UPSTREAM_SIGNED_OUT",...restoreReasons,...closeErrorReasons,"LOGOUT","FORCE","LOAD_FAILED","RESTORE_FAILED","CLOSED_ERROR","request_ttl"]]
 ]);
@@ -120,6 +121,10 @@ export function diagnosticLogger(write){
    // Whether the stored OAuth grants were brought back at start, or why not: a fixed outcome and a count.
    if(["RESTORED","ABSENT","REJECTED","LOAD_FAILED","SAVE_FAILED","CLEAR_FAILED"].includes(event.outcome))
     write(JSON.stringify({event:"oauth_state",outcome:event.outcome,grants:safeNumber(event.grants)>=0?event.grants:undefined}));
+   return;
+  }
+  if(event?.kind==="browser_observation"){
+   if(event.reason==="projection_failed")write(JSON.stringify({event:event.kind,reason:event.reason}));
    return;
   }
   if(event?.kind==="site_open_failed"){

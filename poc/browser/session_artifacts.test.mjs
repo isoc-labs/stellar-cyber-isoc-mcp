@@ -61,7 +61,7 @@ test("clearing client artifacts discards a read that is still verifying and pres
  }finally{store.close();}
 });
 
-test("capture capacity evicts the oldest fully read item and keeps unread or partly read items",async()=>{
+test("capture capacity evicts the least recently accessed fully read item and keeps unread or partly read items",async()=>{
  const store=createSessionArtifacts({origin,verify:async()=>({authenticated:true}),evictDelivered:true});
  try{
    const ids=Array.from({length:8},()=>store.store(png,"page").data.id);
@@ -70,10 +70,10 @@ test("capture capacity evicts the oldest fully read item and keeps unread or par
    assert.equal(store.store(png,"page").status,"ARTIFACT_LIMIT");
    await store.read(ids[2]);
    await store.read(ids[1]);
-   assert.equal(store.store(png,"page").status,"OK");
-   assert.equal((await store.read(ids[1])).status,"ARTIFACT_EXPIRED");
-   assert.equal(store.store(png,"page").status,"OK");
+   assert.deepEqual(store.store(png,"page").data.evicted_artifact_ids,[ids[2]]);
    assert.equal((await store.read(ids[2])).status,"ARTIFACT_EXPIRED");
+   assert.deepEqual(store.store(png,"page").data.evicted_artifact_ids,[ids[1]]);
+   assert.equal((await store.read(ids[1])).status,"ARTIFACT_EXPIRED");
    assert.equal(store.store(png,"page").status,"ARTIFACT_LIMIT");
    acknowledge?.(11,png.length-11);
    assert.equal(store.store(png,"page").status,"ARTIFACT_LIMIT");

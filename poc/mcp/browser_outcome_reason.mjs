@@ -3,9 +3,10 @@ const readinessReasons=new Set(["target_mismatch","document_changed","busy_regio
  "witness_not_unique_or_missing","quiet_window_missing"]);
 const staleReasons=new Set(["not_observed","superseded","expired","document_changed","scope_changed",
  "unknown_reference","frame_changed","element_gone","element_changed","link_changed","observation_changed",
- "download_source_changed","upload_target_changed","point_target_changed","viewport_changed"]);
+ "download_source_changed","upload_target_changed","point_target_changed","viewport_changed","viewport_observation_required"]);
 
 export function browserOutcomeReason(tool,status,reason){
+ if(status==="OBSERVATION_FAILED"&&reason==="projection_failed")return reason;
  if(status==="STALE_REFERENCE"&&staleReasons.has(reason))return reason;
  if(tool==="browser_ready"&&["OK","SURFACE_NOT_OBSERVED","EFFECT_BLOCKED"].includes(status)&&
     readinessReasons.has(reason))return reason;

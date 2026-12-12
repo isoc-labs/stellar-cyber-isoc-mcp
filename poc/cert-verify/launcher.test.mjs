@@ -401,3 +401,15 @@ test("LOGIN_REQUIRED journals a fixed reason and omits member and session data",
    started.shutdown.dispose();
  }finally{await rm(paths.dir,{recursive:true,force:true});}
 });
+
+test("C21 browser observation and cleanup diagnostics log fixed words only",()=>{
+ const events=[],log=diagnosticLogger(line=>events.push(JSON.parse(line)));
+ const site_id="12345678-aaaa-bbbb-cccc-1234567890ab";
+ log({kind:"browser_observation",reason:"projection_failed",detail:"private"});
+ log({kind:"browser_observation",reason:"private"});
+ log({kind:"session_state",outcome:"CLEANUP_INCOMPLETE",reason:"CLEANUP_TIMEOUT",site_id,detail:"private"});
+ assert.deepEqual(events,[
+   {event:"browser_observation",reason:"projection_failed"},
+   {event:"session_state",outcome:"CLEANUP_INCOMPLETE",reason:"CLEANUP_TIMEOUT",site_id}
+ ]);
+});

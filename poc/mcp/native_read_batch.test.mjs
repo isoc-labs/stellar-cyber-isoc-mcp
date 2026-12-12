@@ -406,6 +406,11 @@ test("the Browser listing is product-agnostic and the Native API carrier lists o
     }
     assert.match(tool("act_ref").description,/outcome_facts.*legacy outcome/u);
     assert.match(tool("ready").description,/quiet_ms.*matched witnesses.*busy regions/u);
+    const validateReady=new AjvJsonSchemaValidator().getValidator(tool("ready").inputSchema);
+    const ready={target:{surface:"page",path:"/find?scope=current"},witnesses:[{role:"heading",name:"Results"}],wait_ms:0};
+    assert.equal(validateReady(ready).valid,true);
+    assert.equal(validateReady({...ready,level:"document",semantic_witness:"Results are available"}).valid,true);
+    assert.equal(validateReady({...ready,level:"network_idle"}).valid,false);
     assert.match(tool("navigate").description,/url_after.*reloads only if/u);
     const navigate=tools.find(tool=>tool.name==="browser_navigate");
     assert.deepEqual(navigate.inputSchema.properties.surface.enum,["page"]);
@@ -690,6 +695,8 @@ test("universal file tools stage opaque bytes and deliver authenticated spool ra
    const retry=JSON.parse((await invoke("artifact_fetch",{id:item.id,offset:chunk})).content[1].text);
    assert.equal(retry.sha256,params.sha256);
    assert.equal(retry.chunk_sha256,hash(input.subarray(chunk)));
+   assert.equal(retry.transfer_complete,true);
+   assert.equal(summary.transfer_complete,true);
    const jpeg={...params,upload_id:randomUUID(),name:"photo.jpg",mime_type:"image/jpeg"};
    const jpegPut=async(offset,bytes)=>JSON.parse((await invoke("file_put",{...jpeg,offset,data_base64:bytes.toString("base64")})).content[0].text);
    await jpegPut(0,input.subarray(0,chunk));
@@ -751,7 +758,7 @@ test("artifact_fetch reports the completion contract verified on the Web MCP, in
      },{
        content_kind:"file",offset_unit:"bytes",total_bytes:1300*1024+17,revision:whole,sha256:whole,
        offset,chunk_bytes:bytes.length,chunk_sha256:sha(bytes),next_offset:last?null:offset+bytes.length,truncated:!last,
-       payload_kind:"byte_chunk",payload_complete:false,is_final_chunk:last,transfer_complete:false,
+       payload_kind:"byte_chunk",payload_complete:false,is_final_chunk:last,transfer_complete:last,
        chunk_limit_bytes:512*1024,filename:name,payload_filename:name+"."+whole+"."+offset+".bin",mime_type:"image/png",
        resource_uri:"isoc-artifact://capture/"+big+"?offset="+offset,continuation:last?null:{id:big,offset:offset+bytes.length,revision:whole},
      });
@@ -817,4 +824,24 @@ test("artifact reads expose only the current binding's expiry record",async t=>{
  }finally{
    store.close();foreign.close();await client.close();await server.close();
  }
+});
+
+test("an observation that throws is a projection failure only while the browser is still available",async()=>{
+ const proof={status:async()=>({authenticated:true}),
+   compareVisibleIdentifier:async()=>({authenticated:true,current_user_read:true})};
+ let alive=true,crash=false;
+ const browserUi={snapshot:async()=>({status:"OK",data:{surface:"dashboard",controls:[]}}),
+   observe:async()=>{if(crash)alive=false;throw Error("fixture failure");},act_ref:async()=>({status:"OK"}),
+   navigate:async()=>({status:"OK"})};
+ const {server}=await createReadMcpServer(proof,{browserUi,browserControlAvailable:()=>alive,logoutBrowser:async()=>true});
+ const [ct,st]=InMemoryTransport.createLinkedPair();
+ const client=new Client({name:"browser-fixture",version:"0.0.1"});
+ const call=async(name,arguments_={})=>JSON.parse((await client.callTool({name,arguments:arguments_})).content[0].text);
+ try{
+   await server.connect(st);
+   await client.connect(ct);
+   assert.deepEqual(await call("browser_observe",{view:"compact"}),{status:"OBSERVATION_FAILED",data:{reason:"projection_failed"}});
+   crash=true;
+   assert.equal((await call("browser_observe",{view:"compact"})).status,"BROWSER_UNAVAILABLE");
+ }finally{await client.close();await server.close();}
 });

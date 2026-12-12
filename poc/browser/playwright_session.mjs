@@ -415,7 +415,8 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
   // Native download accounting is context-wide. Keep overlapping page actions
   // from associating another tab's completed download with their result.
   const tabAction=(candidate,name,fn)=>!tabs||["artifact_list","file_put"].includes(name)?fn:async(...args)=>{
-    if(actionPage&&actionPage!==candidate)return {status:"BROWSER_BUSY"};
+    if(actionPage&&actionPage!==candidate)return {status:"BROWSER_BUSY",
+      data:{hint:"Wait for the current operation, then reobserve the page before acting."}};
     actionPage=candidate;
     activeActions++;
     try{return await fn(...args);}

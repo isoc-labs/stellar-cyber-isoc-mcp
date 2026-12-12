@@ -24,7 +24,7 @@ async function listen(app,{key,cert}){
  return server;
 }
 
-async function fixture(t){
+async function fixture(t,{beforeViewer,onActivate=()=>{}}={}){
  const cert=await createRelayCertificate();
  const directory=await mkdtemp(join(tmpdir(),"isoc-link-"));
  const gateway=express(),assistant=express();
@@ -38,14 +38,18 @@ async function fixture(t){
  const workspace=createBrowserWorkspace({owner:"grant",member:"alice",resource:origin+"/mcp",registry:channel.registry,capacity:3});
  const [site]=(await channel.registry.add("alice",[{origin:"https://docs.example",alias:"Docs"}])).sites;
  const requests=[];
- const sites={start:()=>null,activate:(_m,id,reason)=>workspace.registered.activate(id,reason),
-  ticket:(m,request)=>workspace.registered.ticket(m,request),viewer:(_m,id,url)=>workspace.registered.viewer(id,url),
+ const sites={start:()=>null,activate:(_m,id,reason,options)=>{
+   onActivate();
+   return workspace.registered.activate(id,reason,options);
+  },
+  ticket:(m,request)=>workspace.registered.ticket(m,request),
   has:workspace.hasRequest,decline:workspace.declineRequest,
   begin:(member,request,profile,prepare)=>workspace.beginSite({connection:"grant",member,request,profile,prepare})};
  channel.attachWorkingSites({status:(_m,id)=>workspace.registered.status(id),activate:sites.activate,close:async(_m,id)=>workspace.registered.close(id)});
  gateway.use((req,_res,next)=>{requests.push({path:req.path,query:req.query,cookie:!!req.headers.cookie});next();});
  const router=express.Router();
  router.use("/site-add",channel.siteConsent({sites,prepare:async input=>{
+  await beforeViewer?.();
   input.onViewer(origin+"/native-login/"+viewerId+"/");
   return {browserControlAvailable:()=>true,dispose:async()=>{}};
  }}));
@@ -104,5 +108,31 @@ test("a signed-out member signs in once on the link and lands on the target view
  await Promise.all([from.waitForURL(f.origin+"/native-login/"+viewerId+"/",{timeout:15000}),from.getByRole("button",{name:"Sign in"}).click()]);
  assert.equal(await from.locator("#viewer").count(),1);
  assert.equal(f.requests.some(request=>request.path==="/native-login/member/"),false,"no stop on the management page");
+ await context.close();
+});
+
+test("C21 concurrent direct-link tabs reach the same pending sign-in viewer",{timeout:40000},async t=>{
+ const started=Promise.withResolvers(),release=Promise.withResolvers(),secondActivation=Promise.withResolvers();
+ let launches=0;
+ const f=await fixture(t,{beforeViewer:()=>{
+   launches++;
+   started.resolve();
+   return release.promise;
+ },onActivate:()=>{if(launches)secondActivation.resolve();}});
+ const context=await f.browser.newContext({serviceWorkers:"block"});
+ await signInConsole(context,f.origin);
+ const first=await context.newPage(),second=await context.newPage();
+ // Start from the same site so these requests carry the already-established member session.
+ await Promise.all([first,second].map(page=>page.goto(f.origin+"/native-login/member/")));
+ const opening=first.goto(f.link);
+ await started.promise;
+ const concurrent=second.goto(f.link);
+ await secondActivation.promise;
+ release.resolve();
+ await Promise.all([opening,concurrent]);
+ const expected=f.origin+"/native-login/"+viewerId+"/";
+ assert.equal(first.url(),expected);
+ assert.equal(second.url(),expected);
+ assert.equal(launches,1);
  await context.close();
 });

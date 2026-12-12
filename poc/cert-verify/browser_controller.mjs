@@ -61,7 +61,7 @@ export function createBrowserController({resource,authorizeOwner,admit,publishLo
        if(closed||signal.aborted)throw Error("Native login admission unavailable");
        const lease=human.attach({page,tabs,signal,owner,ready,loadIssue,cancelSignIn,
          secondary:true,returnControl:candidate=>verify(()=>returnControl(candidate)),generic,origin:profile.origin});
-       onViewer(url.origin+"/native-login/"+lease.id+"/");
+       onViewer(url.origin+"/native-login/"+lease.id+"/",lease.signal);
        return lease;
      }},restore);
  };

@@ -925,3 +925,143 @@ test("capacity keeps a working browser when its encrypted final snapshot fails",
  assert.equal((await workspace.registered.activate(f.second.site_id)).auth_state,"login_required");
  assert.equal(workspace.authStatus(f.first.site_id).state,"closed_idle");
 });
+
+test("a holder's local expiry retains the sign-in while a peer is open",async t=>{
+ let clock=Date.now();
+ const f=await setup(t,{clock:()=>clock});
+ const siteOwners=new Map(),left=fake(),right=fake();
+ left.sessionExpiresAt=()=>clockStart+1000;
+ const clockStart=clock;
+ const a=f.build({siteOwners}),b=f.build({siteOwners,owner:"peer"});
+ const c=f.build({siteOwners,owner:"third",prepareRegistered:async({restoreState,onRestoreResult})=>{
+   assert.equal(restoreState.cookies[0].value,"peer-state");
+   await onRestoreResult({outcome:"RESTORED"});
+   return fake("ai");
+ }});
+ t.after(()=>Promise.all([a.close(),b.close(),c.close()]));
+ const id=f.first.site_id;
+ assert.equal(await (await begin(f,a,f.first,left)).handBack(),true);
+ right.rotate("peer-state");
+ assert.equal(await (await begin(f,b,f.first,right,"peer")).handBack(),true);
+ const leftSite=a.resolve(id,undefined,false).site;
+ await a.markReady(leftSite); // The shared record now carries A's earlier deadline.
+ clock+=1001;
+ assert.equal(await a.nativeEnded(leftSite,"expired"),true);
+ assert.equal(await f.store.exists(key(f.first)),true);
+ assert.equal((await c.registered.activate(id)).auth_state,"ready");
+ assert.equal(await b.registered.close(id,"closed_logout"),true);
+ assert.equal(await f.store.exists(key(f.first)),false);
+});
+
+for(const failure of ["missing","throws"]){
+ test("logout closes a live browser when registry lookup "+failure,async t=>{
+  const f=await setup(t);
+  let unavailable=false,disposed=false;
+  const workspace=f.build({registry:{...f.registry,select:(...args)=>{
+    if(!unavailable)return f.registry.select(...args);
+    if(failure==="throws")throw Error("registry unavailable");
+    return {};
+  }}});
+  const binding=fake();
+  binding.dispose=async()=>{disposed=true;};
+  assert.equal(await (await begin(f,workspace,f.first,binding)).handBack(),true);
+  unavailable=true;
+  assert.equal(await workspace.close("closed_logout"),true);
+  assert.equal(disposed,true);
+ });
+}
+
+test("failed member-wide cleanup is visible and releases the claim after the cleanup bound",async t=>{
+ const f=await setup(t);
+ const id=f.first.site_id,siteOwners=new Map(),siteCapacity={limit:1,usage:0};
+ const cleanupBound=Promise.withResolvers();
+ const a=f.build({siteOwners,siteCapacity,waitCleanup:()=>cleanupBound.promise});
+ const b=f.build({owner:"peer",siteOwners,siteCapacity});
+ t.after(()=>Promise.all([a.close(),b.close()]));
+ const binding=fake();
+ binding.dispose=async()=>{throw Error("private cleanup error");};
+ assert.equal(await (await begin(f,a,f.first,binding)).handBack(),true);
+ assert.equal(await a.registered.close(id,"closed_logout"),false);
+ assert.equal(b.registered.status(id).reason,"CLEANUP_INCOMPLETE");
+ assert.equal((await b.registered.activate(id)).status,"SITE_BUSY");
+ cleanupBound.resolve();
+ await new Promise(setImmediate);
+ assert.equal(siteOwners.size,0);
+ assert.equal((await b.registered.activate(id)).status,"OK");
+ assert.ok(f.diagnostics.some(event=>event.reason==="CLEANUP_TIMEOUT"));
+});
+
+test("a stalled cleanup past its bound frees the claim but keeps the browser counted until disposal ends",async t=>{
+ const f=await setup(t);
+ const id=f.first.site_id,siteOwners=new Map(),siteCapacity={limit:1,usage:0};
+ const cleanupBound=Promise.withResolvers(),stalled=Promise.withResolvers();
+ const a=f.build({siteOwners,siteCapacity,waitCleanup:()=>cleanupBound.promise});
+ const b=f.build({owner:"peer",siteOwners,siteCapacity});
+ t.after(()=>{stalled.resolve();return Promise.all([a.close(),b.close()]);});
+ const binding=fake();
+ let disposed=false;
+ binding.dispose=async()=>{await stalled.promise;disposed=true;};
+ assert.equal(await (await begin(f,a,f.first,binding)).handBack(),true);
+ const closing=a.registered.close(id,"closed_logout");
+ cleanupBound.resolve();
+ await new Promise(setImmediate);
+ assert.equal(siteOwners.size,0);
+ assert.equal(disposed,false);
+ assert.equal(siteCapacity.lingering,1);
+ assert.equal((await b.registered.activate(id)).status,"LIMIT_EXCEEDED");
+ stalled.resolve();
+ await closing;
+ await new Promise(setImmediate);
+ assert.equal(disposed,true);
+ assert.equal(siteCapacity.lingering,0);
+ assert.equal((await b.registered.activate(id)).status,"OK");
+});
+
+test("direct activation waits for the workspace's viewer and reopens a detached viewer",async t=>{
+ const f=await setup(t);
+ const id=f.first.site_id,a=f.build(),viewerLease=new AbortController();
+ t.after(()=>a.close());
+ const pending=await a.registered.activate(id);
+ const start=Promise.withResolvers(),continueLaunch=Promise.withResolvers();
+ const url=new URL("/native-login/"+randomUUID()+"/",resource).href;
+ const opened=a.beginSite({connection:options.owner,member,request:new URL(pending.login_url).searchParams.get("request"),
+   profile:await f.registry.prepare(f.first),prepare:async ({onViewer})=>{
+     start.resolve();
+     await continueLaunch.promise;
+     onViewer(url,viewerLease.signal);
+     return fake();
+   }});
+ await start.promise;
+ const direct=a.registered.activate(id,undefined,{viewer:true});
+ // A turn of the event loop lets the direct activation reach the suspended viewer startup.
+ const raced=await Promise.race([direct,new Promise(resolve=>setImmediate(()=>resolve("waiting")))]);
+ continueLaunch.resolve();
+ assert.equal(raced,"waiting");
+ assert.equal((await direct).login_url,url);
+ await opened.binding;
+ viewerLease.abort();
+ const replacement=await a.registered.activate(id,undefined,{viewer:true});
+ assert.equal(replacement.status,"OK");
+ assert.ok(new URL(replacement.login_url).searchParams.has("request"));
+});
+
+test("registered MCP routing accepts a live page id across two site activations",async t=>{
+ const f=await setup(t);
+ const workspace=f.build();
+ t.after(()=>workspace.close());
+ const [a,b]=[f.first,f.second];
+ for(const [record,label] of [[a,"alpha"],[b,"beta"]]){
+   const binding={...fake(),browserControlAvailable:()=>true,ui:{snapshot:()=>({status:"OK",data:{label}})}};
+   assert.equal(await (await begin(f,workspace,record,binding)).handBack(),true);
+ }
+ const route=workspace.resolve(a.site_id,undefined,true);
+ const binding=await route.site.binding;
+ const {handlers}=createBrowserMcpServer(null,{workspace,primarySite:route.site,browserUi:binding.ui,browserControlAvailable:binding.browserControlAvailable});
+ const call=async(name,args)=>JSON.parse((await handlers.callTool({params:{name,arguments:args}},{})).content[0].text);
+ for(const record of [a,b,a])assert.equal((await call("site_login",{site_id:record.site_id})).auth_state,"ready");
+ const seen=await call("browser_snapshot",{page_id:route.page});
+ assert.equal(seen.status,"OK",JSON.stringify(seen));
+ assert.equal(seen.page_id,route.page);
+ assert.equal(seen.data.label,"alpha");
+ assert.equal((await call("browser_snapshot",{site_id:b.site_id,page_id:route.page})).status,"ROUTE_UNAVAILABLE");
+});

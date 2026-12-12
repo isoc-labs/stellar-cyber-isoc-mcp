@@ -36,6 +36,8 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
  function record(owner,event){
    audit.push(Object.freeze({connection_id:owner,...event}));
    if(audit.length>auditCapacity)audit.shift();
+   if(event.status==="OBSERVATION_FAILED"&&event.reason==="projection_failed")
+     try{onDiagnostic?.({kind:"browser_observation",reason:event.reason});}catch{}
  }
  const u=new URL(resource),issuer=new URL(u.origin+"/"),metadata=new URL("/.well-known/oauth-protected-resource/mcp",issuer).href;
  function attachWorkspace(entry,member,phase){
@@ -392,9 +394,8 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
        const entries=[...memberOf].filter(([,id])=>id===member).map(([owner])=>liveEntry(owner)).filter(Boolean);
        return entries.length===1?entries[0].workspace.requestSite():null;
      },
-     activate:(member,id,scope)=>siteEntry(member,id,scope)?.workspace.registered?.activate(id),
+     activate:(member,id,scope,options)=>siteEntry(member,id,scope)?.workspace.registered?.activate(id,undefined,options),
      ticket:(member,request)=>ticketEntry(member,request)?.workspace.registered?.ticket(member,request),
-     viewer:(member,id,url)=>siteEntry(member,id)?.workspace.registered?.viewer(id,url),
      has:(member,request)=>ticketEntry(member,request)!==null,
      decline:(member,request)=>ticketEntry(member,request)?.workspace.declineRequest(member,request),
      begin(member,request,profile,prepare){

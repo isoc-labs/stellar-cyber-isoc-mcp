@@ -36,7 +36,7 @@ async function serve(router){
  return {call,close:()=>new Promise(resolve=>{server.closeAllConnections();server.close(resolve);})};
 }
 
-async function harness(t,{prepared=[],capacity=3,prepare=null,diagnose=undefined}={}){
+async function harness(t,{prepared=[],capacity=3,prepare=null,diagnose=undefined,onActivate=()=>{}}={}){
  const directory=await mkdtemp(join(tmpdir(),"isoc-native-direct-"));
  t.after(()=>rm(directory,{recursive:true,force:true}));
  const dpPolicy=createDpTargetPolicy({resolve:async()=>["8.8.8.8"],probe:async()=>({authorized:true,hostnameOk:true,pin})});
@@ -48,9 +48,11 @@ async function harness(t,{prepared=[],capacity=3,prepare=null,diagnose=undefined
  let viewerCount=0;
  const sites={
   start:()=>null,
-  activate:(member,id,reason)=>member==="alice"?workspace.registered.activate(id,reason):null,
+  activate:(member,id,reason,options)=>{
+   onActivate();
+   return member==="alice"?workspace.registered.activate(id,reason,options):null;
+  },
   ticket:(member,request)=>member==="alice"?workspace.registered.ticket(member,request):null,
-  viewer:(member,id,url)=>member==="alice"?workspace.registered.viewer(id,url):null,
   has:(member,request)=>member==="alice"&&workspace.hasRequest(member,request),
   decline:(member,request)=>workspace.declineRequest(member,request),
   begin:(member,request,profile,prepare)=>member==="alice"?workspace.beginSite({connection:"grant",member,request,profile,prepare}):null
@@ -445,4 +447,75 @@ test("a sign-in link whose browser cannot be opened shows the same page and repo
  assert.match(response.text,/Site could not be opened/u);
  assert.deepEqual(events,[{kind:"site_open_failed",stage:"binding",cause:"allocator_config"}]);
  assert.equal(JSON.stringify(events).includes("leak"),false);
+});
+
+test("a direct link opened during viewer startup waits for that connection's viewer",async t=>{
+ const started=Promise.withResolvers(), release=Promise.withResolvers(), activated=Promise.withResolvers();
+ let starts=0;
+ const h=await harness(t,{prepare:async input=>{
+  starts++;
+  started.resolve();
+  await release.promise;
+  input.onViewer(viewer(21));
+  return {dispose:async()=>{}};
+ },onActivate:()=>{if(starts)activated.resolve();}});
+ const cookie=h.cookieOf(await h.signIn("alice",aliceCode));
+ const link=new URL(h.link);
+ const first=h.get(link.pathname+link.search,cookie);
+ await started.promise;
+ const second=h.get(link.pathname+link.search,cookie);
+ await activated.promise;
+ release.resolve();
+ for(const result of await Promise.all([first,second])){
+  assert.equal(result.status,303,result.text);
+  assert.equal(result.headers.location,viewer(21));
+ }
+ assert.equal(starts,1);
+});
+
+test("a completed launch with no viewer refuses with a fixed reason and the direct link can start again",async t=>{
+ let starts=0;
+ const h=await harness(t,{prepare:async input=>{
+   if(++starts===2)input.onViewer(viewer(22));
+   return {dispose:async()=>{}};
+ }});
+ const cookie=h.cookieOf(await h.signIn("alice",aliceCode));
+ const link=new URL(h.link);
+ const first=await h.get(link.pathname+link.search,cookie);
+ assert.equal(first.status,409,first.text);
+ assert.match(first.text,/VIEWER_UNAVAILABLE/u);
+ const second=await h.get(link.pathname+link.search,cookie);
+ assert.equal(second.status,303,second.text);
+ assert.equal(second.headers.location,viewer(22));
+});
+
+test("a registered page id still routes after activating a second site and returning",async t=>{
+ const h=await mcp(t);
+ const id=h.site.site_id;
+ const a=h.workspace.resolve(id,undefined,true).page;
+ const second=await h.call("site_login",{origin:"https://second.example"});
+ const pending=await h.workspace.registered.activate(second.site_id);
+ const request=new URL(pending.login_url).searchParams.get("request");
+ const opened=h.workspace.beginSite({connection:"grant",member:"alice",request,profile:{...h.channel.registry.select("alice",second.site_id).site,generic:true},
+  prepare:()=>({browserControlAvailable:()=>true,dispose:async()=>{},ui:{snapshot:()=>({status:"OK",data:{}})}})});
+ assert.equal(await opened.verify(),true);
+ assert.equal((await h.call("site_login",{site_id:id})).auth_state,"ready");
+ const result=await h.call("browser_snapshot",{page_id:a});
+ assert.equal(result.status,"OK",JSON.stringify(result));
+ assert.equal(result.page_id,a);
+});
+
+test("site status distinguishes a live binding with no usable page from AI readiness",async t=>{
+ const h=await harness(t);
+ const pending=await h.workspace.registered.activate(h.site.site_id);
+ const request=new URL(pending.login_url).searchParams.get("request");
+ let available=true;
+ const opened=h.workspace.beginSite({connection:"grant",member:"alice",request,profile:{...h.site,generic:true},
+  prepare:()=>({browserControlAvailable:()=>available,listPages:()=>available?[{id:"fixture-page",ui:{}}]:[],dispose:async()=>{}})});
+ assert.equal(await opened.verify(),true);
+ available=false;
+ const current=h.workspace.registered.status(h.site.site_id);
+ assert.equal(current.session_state,"unavailable");
+ assert.equal(current.auth_state,"unavailable");
+ assert.equal(h.workspace.authStatus(h.site.site_id).state,"unavailable");
 });

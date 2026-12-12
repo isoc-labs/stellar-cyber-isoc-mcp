@@ -153,15 +153,18 @@ test("universal snapshot projects a mixed page and stays observable when a frame
 
 test("browser navigation serializes actions and suppresses results after identity loss",async()=>{
  const origin="https://fixture.invalid";
- let complete,authed=true;
- const page={url:()=>origin+"/home",goto:()=>new Promise(resolve=>{complete=resolve;})};
+ const started=Promise.withResolvers(), completion=Promise.withResolvers();
+ let authed=true;
+ const page={url:()=>origin+"/home",goto:()=>{started.resolve();return completion.promise;}};
  const browser=createBrowserNavigation(page,origin,async()=>({authenticated:authed}));
  const first=browser.navigate({surface:"page",path:"/cases"});
- await new Promise(resolve=>setTimeout(resolve,20));
- assert.deepEqual(await browser.snapshot(),{status:"BROWSER_BUSY"});
+ await started.promise;
+ const reading=browser.snapshot();
+ assert.equal((await browser.navigate({surface:"page",path:"/other"})).status,"BROWSER_BUSY");
  authed=false;
- complete({ok:()=>true,status:()=>200});
+ completion.resolve({ok:()=>true,status:()=>200});
  assert.deepEqual(await first,{status:"AUTH_REQUIRED"});
+ assert.deepEqual(await reading,{status:"AUTH_REQUIRED"});
 });
 
 test("semantic observation and inspection expose ordinary values and exclude verification codes",async()=>{
@@ -1531,4 +1534,177 @@ test("generic navigation reports a committed redirect or query normalisation ins
  landing=origin+"/landing";
  await ui.navigate({surface:"page",path:"/"});
  assert.deepEqual(await ui.ready({target:{surface:"page",path:"/"},witnesses:[{role:"heading",name:"Results"}],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED",data:{reason:"target_mismatch"}});
+});
+
+test("compact projection keeps non-geometric text next to a pointer control",async()=>{
+ const {page,ui}=pointFixture();
+ const box={x:4,y:15,width:90,height:20};
+ page.ariaSnapshotJSON=async()=>[
+   {role:"heading",name:"Navigation"},
+   {role:"generic",cursor:"pointer",ref:"e1",box}
+ ];
+ const locate=page.locator;
+ page.locator=selector=>({...locate(selector),evaluate:async fn=>fn.name==="readProjection"?{text:"Expand"}:null});
+ const result=await ui.observe({view:"compact"});
+ assert.equal(result.status,"OK",JSON.stringify(result));
+ assert.ok(result.data.items.some(item=>item.name==="Navigation"));
+ assert.ok(result.data.items.some(item=>item.clickable&&item.text==="Expand"));
+});
+
+test("a projection exception records a fixed observation diagnostic",async()=>{
+ const {page,ui}=pointFixture();
+ page.ariaSnapshotJSON=async()=>{throw Error("private renderer contents");};
+ const result=await ui.observe({view:"compact"});
+ assert.deepEqual(result,{status:"OBSERVATION_FAILED",data:{reason:"projection_failed"}});
+ assert.equal(browserDiagnosticsFor(page).at(-1).reason,"projection_failed");
+});
+
+test("a target observation gives a point-basis diagnosis without dispatch",async()=>{
+ const {page,ui,calls}=pointFixture();
+ const handle={evaluate:async()=>({tag:"BUTTON",documentId:1}),
+   boundingBox:async()=>({x:10,y:20,width:40,height:25}),isEnabled:async()=>true,dispose:async()=>{}};
+ // The lookup composes role locators (name, icon and unnamed candidates) and reads each candidate's ARIA node.
+ const locator={count:async()=>1,elementHandle:async()=>handle,
+   ariaSnapshotJSON:async()=>[{role:"button",name:"Continue"}],evaluate:async()=>true};
+ for(const compose of ["filter","and","or","nth"])locator[compose]=()=>locator;
+ page.mainFrame().getByRole=()=>locator;
+ page.mainFrame().locator=()=>locator;
+ const target=await ui.observe({view:"target",target:{role:"button",name:"Continue"}});
+ assert.equal(target.status,"OK",JSON.stringify(target));
+ const point=await ui.act_point({revision:target.data.revision,kind:"click",x:20,y:30});
+ assert.equal(point.status,"STALE_REFERENCE");
+ assert.equal(point.data.reason,"viewport_observation_required");
+ assert.match(point.data.hint,/compact or interactive/u);
+ assert.deepEqual(calls,[]);
+});
+
+test("C22 readiness path targets ignore an unspecified query, but require a supplied query",async()=>{
+ const origin="https://fixture.invalid",found={count:async()=>1};
+ const page={url:()=>origin+"/find?filter=active",
+  getByRole:()=>({filter:()=>({...found,and:()=>found})}),
+  locator:()=>({count:async()=>0,evaluateAll:async()=>[]})};
+ const ui=createBrowserNavigation(page,origin,async()=>({authenticated:true}),{effectGate:createEffectGate()});
+ const input={target:{surface:"page",path:"/find"},witnesses:[{role:"heading",name:"Results"}],wait_ms:0};
+ assert.equal((await ui.ready(input)).data.state,"READY");
+ assert.equal((await ui.ready({...input,target:{surface:"page",path:"/find?filter=other"}})).data.reason,"target_mismatch");
+});
+
+
+test("C22 target name normalization removes icon tokens without fuzzy matching",async()=>{
+ const {normalizeTargetName}=await import("./playwright_semantics.mjs");
+ assert.equal(normalizeTargetName("  \uE000 Status   settings expand_more ",["expand_more"]),"Status settings");
+ assert.equal(normalizeTargetName("Status settings expanded",["expand"]),"Status settings expanded");
+ assert.equal(normalizeTargetName("F\u{F0000}ilter"),"Filter");
+});
+
+test("C22 navigation outcomes distinguish a verified route, pending work and missing evidence",async()=>{
+ const {navigationOutcome}=await import("./outcome_tracker.mjs");
+ assert.equal(navigationOutcome({matched:true,pending:true}),"destination_reached");
+ assert.equal(navigationOutcome({matched:true,ready:true}),"content_ready");
+ assert.equal(navigationOutcome({changed:true}),"wrong_destination");
+ assert.equal(navigationOutcome({pending:true,dispatched:true}),"in_progress");
+ assert.equal(navigationOutcome({dispatched:true}),"outcome_unverified");
+ assert.equal(navigationOutcome({failed:true,matched:true}),"failed");
+});
+
+test("C22 rows align split cells with their headers using generic geometry",async()=>{
+ const {runInNewContext}=await import("node:vm");
+ const {extractRows}=await import("./page_extract.mjs");
+ const selectors={
+  grid:"table",row:"[role=row]",header:"[role=columnheader]",cell:"[role=gridcell]"
+ };
+ function element(type,{x=0,y=0,text="",attrs={}}={},children=[]){
+  const node={children,localName:"div",text,attrs,
+   matches:selector=>selector.split(",").map(part=>part.trim()).includes(selectors[type]),
+   getAttribute:key=>attrs[key]??null,
+   getBoundingClientRect:()=>({left:x,right:x+100,top:y,width:100,height:20}),
+   querySelectorAll(selector){
+    return children.flatMap(child=>[...(child.matches(selector)?[child]:[]),...child.querySelectorAll(selector)]);
+   },
+   closest(selector){return this.matches(selector)?this:this.parentElement?.closest(selector)??null;}
+  };
+  for(const child of children)child.parentElement=node;
+  return node;
+ }
+ function pane(x,label,value){
+  return element("container",{},[
+   element("row",{x,y:0},[element("header",{text:label})]),
+   element("row",{x,y:20,attrs:{"aria-rowindex":"40"}},[element("cell",{text:value})])
+  ]);
+ }
+ const grid=element("grid",{attrs:{"aria-rowcount":"100"}},[pane(0,"ID","39"),pane(100,"Name","Alpha")]);
+ const root=element("root",{},[grid]);
+ const document={querySelectorAll:selector=>root.querySelectorAll(selector),createTreeWalker(node){
+  let emitted=false;
+  return {nextNode(){
+   if(emitted||!node.text)return null;
+   emitted=true;
+   return {nodeValue:node.text,parentElement:node};
+  }};
+ }};
+ const result=await extractRows({evaluate:(fn,args)=>runInNewContext("("+fn.toString()+")(args)",{
+  args,document,NodeFilter:{SHOW_TEXT:4},getComputedStyle:()=>({display:"block",visibility:"visible"})
+ })});
+ assert.deepEqual(JSON.parse(JSON.stringify(result.rows)),[{row_index:0,cells:["39","Alpha"]}]);
+ assert.deepEqual(Array.from(result.columns),["ID","Name"]);
+ assert.equal(result.virtualized,true);
+});
+
+test("C22 the settle tracker sees same-document commits and filters app requests by origin and action",async()=>{
+ const {createOutcomeTracker}=await import("./outcome_tracker.mjs");
+ const page=new EventEmitter(),main={};
+ const origin="https://fixture.invalid",destination=origin+"/next#content";
+ let url=origin+"/start",now=100;
+ Object.assign(page,{
+  url:()=>url,mainFrame:()=>main,
+  evaluate:async code=>code.includes("document.fonts")?
+   {document:true,layout:"stable",images:false,fonts:false,indicator:false}:
+   {origin:1,count:0,documentUrl:origin+"/start",idle:1000,loading:false}
+ });
+ const tracker=createOutcomeTracker(page,{now:()=>now});
+ const request=url=>({url:()=>url,resourceType:()=>"fetch"});
+ const before=request(origin+"/earlier");
+ page.emit("request",before);
+ now=200;
+ const mark=await tracker.begin();
+ tracker.dispatched(mark);
+ const other=request("https://other.invalid/fetch"),app=request(origin+"/data");
+ page.emit("request",other);
+ assert.equal((await tracker.readiness()).requests,false);
+ page.emit("request",app);
+ assert.equal((await tracker.readiness()).requests,true);
+ const outcome=tracker.settleDestination(mark,{matches:value=>value===destination,maxMs:500,dispatchMs:5});
+ queueMicrotask(()=>{
+  now=230;
+  url=destination;
+  page.emit("framenavigated",main);
+ });
+ const result=await outcome;
+ assert.equal(result.outcome,"destination_reached");
+ assert.equal(result.facts.route_changed,true);
+ assert.equal(result.phase_ms.url_change,30);
+ page.emit("requestfinished",app);
+ assert.equal((await tracker.readiness()).requests,false);
+ tracker.dispose();
+});
+
+test("application readiness does not wait on a same-origin request open past the stale limit",async()=>{
+ const {createOutcomeTracker}=await import("./outcome_tracker.mjs");
+ const page=new EventEmitter(),main={};
+ const origin="https://fixture.invalid";
+ let now=1000;
+ Object.assign(page,{
+  url:()=>origin+"/mail",mainFrame:()=>main,
+  evaluate:async code=>code.includes("document.fonts")?
+   {document:true,layout:"stable",images:false,fonts:false,indicator:false}:
+   {origin:1,count:0,documentUrl:origin+"/mail",idle:1000,loading:false}
+ });
+ const tracker=createOutcomeTracker(page,{now:()=>now,staleRequestMs:15000});
+ page.emit("request",{url:()=>origin+"/poll",resourceType:()=>"xhr"});
+ assert.equal((await tracker.readiness()).requests,true);
+ now+=15001;
+ assert.equal((await tracker.readiness()).requests,false);
+ page.emit("request",{url:()=>origin+"/data",resourceType:()=>"fetch"});
+ assert.equal((await tracker.readiness()).requests,true);
+ tracker.dispose();
 });

@@ -104,7 +104,11 @@ test("Chromium captures original device pixels, rerenders responsive layouts and
    assert.deepEqual(await ui.capture({kind:"region",rect:{x:790,y:0,width:11,height:10}}),{status:"CAPTURE_LIMIT"});
    assert.deepEqual(await ui.capture({kind:"viewport",resolution:"arbitrary"}),{status:"INVALID_INPUT"});
    await page.locator("main").evaluate(node=>{node.style.height="6100px";});
-   assert.deepEqual(await ui.capture({kind:"full_page"}),{status:"CAPTURE_LIMIT"});
+   // C-09: the refusal states the measured size and the tile limit as fixed fields.
+   const oversized=await ui.capture({kind:"full_page"});
+   assert.equal(oversized.status,"CAPTURE_LIMIT");
+   assert.deepEqual(Object.keys(oversized.data).sort(),["height_pixels","max_tiles","pixels","width_pixels"]);
+   assert.equal(oversized.data.pixels,oversized.data.width_pixels*oversized.data.height_pixels);
    await page.locator("input").first().evaluate(node=>node.type="password");
    artifacts.clear();
    assert.equal((await ui.capture({kind:"viewport",resolution:"uhd"})).status,"OK","a password-type field does not stop a capture");

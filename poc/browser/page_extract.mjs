@@ -188,47 +188,108 @@ function pageRows([skip,{index,start,count}]){
   for(const node of element.querySelectorAll("[aria-label],[aria-labelledby],[aria-describedby],[title],img[alt],svg"))named(node);
   return normalized([...names].join(", "));
  };
- const owns=node=>node.closest(tableSelector)===table;
- const cellsOf=row=>[...row.querySelectorAll(cellSelector)].filter(cell=>owns(cell)&&
+ const cellsOf=(row,owner)=>[...row.querySelectorAll(cellSelector)].filter(cell=>cell.closest(tableSelector)===owner&&
   cell.closest(rowSelector)===row&&cell.parentElement.closest(cellSelector)?.closest(rowSelector)!==row);
- const rowElements=[...table.querySelectorAll(rowSelector)].filter(row=>owns(row)&&eligible(row,skip));
- const rows=rowElements.map(row=>({row,cells:cellsOf(row)}));
+ const readRows=owner=>[...owner.querySelectorAll(rowSelector)].filter(row=>
+  row.closest(tableSelector)===owner&&eligible(row,skip)).map(row=>{
+   const cells=cellsOf(row,owner),rect=row.getBoundingClientRect();
+   return {row,cells,pane:row.parentElement,rect,index:row.getAttribute("aria-rowindex"),
+    key:row.getAttribute("data-row-key")??row.getAttribute("data-row-id")??row.getAttribute("row-id")};
+  });
+ const rows=readRows(table);
  const isColumnHeader=cell=>cell.matches("[role=columnheader],.ag-header-cell")||
   cell.localName==="th"&&cell.getAttribute("scope")!=="row"&&cell.getAttribute("role")!=="rowheader";
  const isHeader=({row,cells})=>!!row.closest("thead")||row.matches(".ag-header-row")||
   cells.some(cell=>cell.matches("[role=columnheader],.ag-header-cell"))||
   cells.length>0&&cells.every(isColumnHeader);
- const headers=rows.filter(isHeader);
- const head=headers.find(({cells})=>cells.some(isColumnHeader))??headers[0];
- const columns=head?.cells.map(cellText)??[];
- const columnIds=new Map(),columnIndexes=new Map();
- for(const [index,cell] of (head?.cells??[]).entries()){
-  if(cell.hasAttribute("col-id"))columnIds.set(cell.getAttribute("col-id"),index);
-  if(cell.hasAttribute("aria-colindex"))columnIndexes.set(cell.getAttribute("aria-colindex"),index);
+ const colIndex=cell=>cell.getAttribute("aria-colindex");
+ const colId=cell=>cell.getAttribute("col-id")??cell.getAttribute("data-column-key");
+ const sideBySide=(left,right)=>left.width>0&&right.width>0&&
+  (left.right<=right.left+1||right.right<=left.left+1);
+ const aligned=(left,right)=>left.height>0&&Math.abs(left.top-right.top)<=2&&Math.abs(left.height-right.height)<=2;
+ const compatible=(left,right)=>left.pane!==right.pane&&
+  sideBySide(left.rect,right.rect)&&aligned(left.rect,right.rect)&&
+  (!left.index||!right.index||left.index===right.index)&&(!left.key||!right.key||left.key===right.key);
+ // Sibling ARIA grids can be panes of one virtual table. Require both shared row
+ // identity and disjoint column positions before including another grid.
+ const virtualCount=table.getAttribute("aria-rowcount");
+ const sourceRows=rows.slice();
+ if(table.matches('[role="grid"],[role="treegrid"]')&&Number(virtualCount)>0){
+  const positions=entries=>new Set(entries.filter(isHeader).flatMap(row=>row.cells.map(colIndex)).filter(Boolean));
+  const columnsHere=positions(sourceRows);
+  for(const peer of table.parentElement.children){
+   if(peer===table||!tables.includes(peer)||!peer.matches('[role="grid"],[role="treegrid"]')||
+      peer.getAttribute("aria-rowcount")!==virtualCount)continue;
+   const peerRows=readRows(peer),otherColumns=positions(peerRows);
+   if(!columnsHere.size||!otherColumns.size||[...otherColumns].some(index=>columnsHere.has(index)))continue;
+   const body=sourceRows.filter(row=>!isHeader(row)&&(row.index||row.key));
+   const peerBody=peerRows.filter(row=>!isHeader(row));
+   if(!body.some(left=>peerBody.some(right=>compatible(left,right)&&
+      (left.index&&left.index===right.index||left.key&&left.key===right.key))))continue;
+   rows.push(...peerRows);
+   for(const index of otherColumns)columnsHere.add(index);
+  }
  }
- const values=cells=>{
-  if(!columns.length)return cells.map(cellText);
+ const byLeft=(left,right)=>left.rect.left-right.rect.left;
+ const headers=rows.filter(isHeader);
+ const lead=headers.find(({cells})=>cells.some(isColumnHeader))??headers[0];
+ const headerPanes=lead?[lead,...headers.filter(row=>row!==lead&&compatible(lead,row))].sort(byLeft):[];
+ const headerCells=headerPanes.flatMap(entry=>entry.cells.map(cell=>({cell,pane:entry.pane})));
+ if(headerCells.every(({cell})=>colIndex(cell)))headerCells.sort((a,b)=>Number(colIndex(a.cell))-Number(colIndex(b.cell)));
+ const columns=headerCells.map(({cell})=>cellText(cell));
+ const headerBoxes=headerPanes.length>1?headerCells.map(({cell})=>cell.getBoundingClientRect()):[];
+ const byPosition=cell=>{
+  if(!headerBoxes.length)return undefined;
+  const box=cell.getBoundingClientRect(),centre=(box.left+box.right)/2;
+  const match=headerBoxes.findIndex(header=>header.left<=centre&&centre<header.right);
+  return match<0?undefined:match;
+ };
+ const columnIds=new Map(),columnIndexes=new Map(),paneColumns=new Map();
+ for(const [index,{cell,pane}] of headerCells.entries()){
+  if(colId(cell))columnIds.set(colId(cell),index);
+  if(colIndex(cell))columnIndexes.set(colIndex(cell),index);
+  const positions=paneColumns.get(pane)??[];
+  positions.push(index);
+  paneColumns.set(pane,positions);
+ }
+ const values=parts=>{
+  if(!columns.length)return parts.flatMap(({cells})=>cells.map(cellText));
   const mapped=Array(columns.length).fill("");
-  for(const [index,cell] of cells.entries()){
-   const column=columnIds.get(cell.getAttribute("col-id"))??columnIndexes.get(cell.getAttribute("aria-colindex"))??index;
-   mapped[column]=cellText(cell);
+  let offset=0;
+  for(const {cells,pane} of parts){
+   for(const [index,cell] of cells.entries()){
+    const column=columnIds.get(colId(cell))??columnIndexes.get(colIndex(cell))??paneColumns.get(pane)?.[index]??(parts.length===1?byPosition(cell):undefined)??offset+index;
+    mapped[column]=cellText(cell);
+   }
+   offset+=cells.length;
   }
   return mapped;
  };
- const declared=Number(table.getAttribute("aria-rowcount"));
+ const declared=Number(virtualCount);
  const repeatedHeader=cells=>columns.some(Boolean)&&cells.length===columns.length&&
   cells.every((value,index)=>value===columns[index]);
- const body=[];
+ const logical=[];
+ const rowsByTop=new Map();
  for(const row of rows){
   if(isHeader(row))continue;
-  const cells=values(row.cells);
-  if(!cells.some(Boolean)||declared>0&&repeatedHeader(cells))continue;
-  body.push(cells);
+  const top=Math.floor(row.rect.top/3);
+  const neighbours=[...(rowsByTop.get(top-1)??[]),...(rowsByTop.get(top)??[]),...(rowsByTop.get(top+1)??[])];
+  const matching=neighbours.filter(parts=>parts.every(part=>compatible(part,row)));
+  if(matching.length===1)matching[0].push(row);
+  else{
+   const parts=[row];
+   logical.push(parts);
+   const bucket=rowsByTop.get(top)??[];
+   bucket.push(parts);
+   rowsByTop.set(top,bucket);
+  }
  }
+ const body=logical.map(parts=>values(parts.sort(byLeft))).filter(cells=>
+  cells.some(Boolean)&&!(declared>0&&repeatedHeader(cells)));
  const total=body.length;
  const slice=body.slice(start,start+count).map((cells,offset)=>({row_index:start+offset,cells}));
- const declaredData=declared>0?Math.max(0,declared-(head?1:0)):0;
- const virtualized=declared>rows.length;
+ const declaredData=declared>0?Math.max(0,declared-(lead?1:0)):0;
+ const virtualized=declared>logical.length+(lead?1:0);
  return {
   status:"OK",
   table_index:index,tables:tables.length,

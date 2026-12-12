@@ -24,21 +24,82 @@ const clean=value=>typeof value==="string"?Array.from(value.slice(0,caps.text*2)
 const digest=value=>createHash("sha256").update(value).digest("hex");
 const linkDigest=value=>typeof value==="string"&&value.length<=2048?digest(value):null;
 
-function readControl(element,{selector,limit,candidate}){
+const escapePattern=value=>value.replace(/[.*+?^${}()|[\]\\]/gu,"\\$&");
+export const normalizeTargetName=(value,icons=[])=>{
+ let name=value.replace(/\p{Co}/gu,"");
+ for(const icon of icons){
+   if(icon)name=name.replace(new RegExp("(?<![\\p{L}\\p{N}_])"+escapePattern(icon)+"(?![\\p{L}\\p{N}_])","gu"),"");
+ }
+ return name.replace(/\s+/gu," ").trim();
+};
+const namePattern=name=>{
+ const glyph="\\p{Co}*";
+ const word=value=>Array.from(value).map(escapePattern).join(glyph);
+ return new RegExp("^(?:\\s|\\p{Co})*"+
+   normalizeTargetName(name).split(" ").map(word).join("(?:\\s|\\p{Co})+")+
+   "(?:\\s|\\p{Co})*$","u");
+};
+// Icon fonts expose ligature source text when the markup does not hide it from ARIA.
+function iconLigatures(root){
+ if(root.hasAttribute("aria-label")||root.hasAttribute("aria-labelledby"))return [];
+ const result=[];
+ for(const node of root.querySelectorAll("span,i,[role=img]")){
+   if(node.childElementCount||node.closest('[aria-hidden="true"],[hidden],[data-secret]'))continue;
+   const token=node.textContent.trim();
+   if(!/^[a-z][a-z0-9_ ]{0,63}$/iu.test(token))continue;
+   const font=getComputedStyle(node).fontFamily;
+   if(/(?:^|[ _-])(?:icons?|symbols)(?:[ _-]|["',]|$)/iu.test(font))result.push(token);
+   if(result.length>=16)break;
+ }
+ return result;
+}
+const namedRole=(base,role,name)=>base.getByRole(role,{name:namePattern(name)});
+
+function readControl(element,{selector,limit,candidate,options=false}){
  if(element.closest(selector))return null;
  const rendered=element.tagName==="SELECT"?
    Array.from(element.selectedOptions).slice(0,limit).map(option=>option.label.slice(0,limit)).join(", "):
    typeof element.value==="string"?element.value:
    element.getAttribute("aria-valuetext")??element.getAttribute("aria-valuenow")??element.innerText;
  const value=typeof rendered==="string"?rendered.slice(0,limit):null;
- if(!candidate)return {name:false,value};
- function hasExplicitLabel(name){
+ const isSelect=element.tagName==="SELECT";
+ const combobox=isSelect||element.getAttribute("role")==="combobox";
+ const optionData={};
+ if(options&&combobox){
+   if(isSelect){
+     optionData.options=Array.from(element.options).slice(0,50).map(option=>({
+       value:option.value.slice(0,limit),label:option.label.slice(0,limit),
+       selected:option.selected,disabled:option.matches(":disabled")
+     }));
+     if(element.options.length>50)optionData.options_truncated=true;
+   }else{
+     const root=element.getRootNode();
+     const ids=["aria-controls","aria-owns"].flatMap(attribute=>
+       (element.getAttribute(attribute)??"").trim().split(/\s+/u).filter(Boolean));
+     const owned=new Set([element,...ids.slice(0,8).map(id=>root.getElementById?.(id)).filter(Boolean)]);
+     const nodes=new Set();
+     const exclude=selector+',input,textarea,select,[contenteditable],[data-secret]';
+     for(const owner of owned){
+       if(owner.closest(exclude))continue;
+       for(const option of owner.querySelectorAll('[role="option"]')){
+         if(option.closest(exclude)||option.querySelector(exclude))continue;
+         nodes.add(option);
+         if(nodes.size>50)break;
+       }
+       if(nodes.size>50)break;
+     }
+     optionData.options=[...nodes].slice(0,50).map(option=>{
+       const label=(option.getAttribute("aria-label")??option.textContent).replace(/\s+/gu," ").trim().slice(0,limit);
+       return {value:(option.getAttribute("value")??option.getAttribute("data-value")??label).slice(0,limit),label,
+         selected:option.getAttribute("aria-selected")==="true",disabled:!!option.closest('[aria-disabled="true"]')};
+     });
+     if(nodes.size>50)optionData.options_truncated=true;
+   }
+ }
+ function labelsForControl(){
    const normalize=text=>text?.replace(/\s+/gu," ").trim()??"";
-   const expected=normalize(name);
-   const value=normalize(typeof element.value==="string"?element.value:
-     element.isContentEditable?element.innerText:null);
-   if(!expected||value&&expected.includes(value))return false;
-   const excluded='input, textarea, select, [contenteditable], [role="textbox"], [data-secret], [hidden], [aria-hidden="true"]';
+
+   const excluded=selector+', input, textarea, select, [contenteditable], [role="textbox"], [data-secret], [hidden], [aria-hidden="true"]';
    const plainLabel=label=>{
      if(!label||label.closest(excluded))return "";
      const walker=document.createTreeWalker(label,NodeFilter.SHOW_TEXT);
@@ -55,9 +116,25 @@ function readControl(element,{selector,limit,candidate}){
      const external=labelledBy.map(id=>plainLabel(element.getRootNode().getElementById?.(id)));
      if(external.every(Boolean))labels.push(external.join(" "));
    }
-   return labels.some(label=>normalize(label)===expected);
+   const explicit=labels.map(normalize).filter(Boolean);
+   const preceding=element.previousElementSibling;
+   const sibling=preceding&&!preceding.matches("button,a,[role=button],[role=link]")&&
+     preceding.checkVisibility({visibilityProperty:true})?plainLabel(preceding):"";
+   const adjacentNode=element.previousSibling;
+   const adjacent=adjacentNode&&adjacentNode.nodeType===Node.TEXT_NODE?normalize(adjacentNode.nodeValue):"";
+   return {explicit,fallback:(explicit[0]||adjacent||sibling||"").slice(0,120)};
  }
- return {name:hasExplicitLabel(candidate),value};
+ const {explicit,fallback}=candidate||combobox?labelsForControl():{explicit:[],fallback:""};
+ const expected=candidate?.replace(/\s+/gu," ").trim();
+ const current=typeof element.value==="string"?element.value.trim():element.isContentEditable?element.innerText.trim():"";
+ return {name:!!expected&&(!current||!expected.includes(current))&&explicit.includes(expected),
+   value,...(combobox?{fallback:fallback||(isSelect?"Unlabelled select":"Unlabelled combobox")}:{}),...optionData};
+}
+function addControlDetails(data,detail,selected){
+ if(detail?.value!=null)data.value=clean(detail.value);
+ if(detail?.options)data.options=detail.options;
+ if(detail?.options_truncated)data.options_truncated=true;
+ if(selected.fallback||!selected.name&&detail?.fallback)data.label_hint=selected.fallback||detail.fallback;
 }
 const controlValueOptions={selector:credentialFields,limit:caps.text*2};
 const boxKeys=["x","y","width","height"];
@@ -126,7 +203,7 @@ function changes(previous,next){
 
 export const staleReference=(reason="element_changed")=>({status:"STALE_REFERENCE",data:{reason}});
 const stale=()=>staleReference("observation_changed");
-const stalePoint=(reason="point_target_changed")=>({status:"STALE_REFERENCE",data:{reason,hint:"Reobserve the page and use a fresh viewport capture or preview."}});
+const stalePoint=(reason="point_target_changed")=>({status:"STALE_REFERENCE",data:{reason,hint:"Reobserve the page in compact or interactive mode and use coordinates from that viewport."}});
 const pointBinding=()=>({
  viewport:{width:innerWidth,height:innerHeight},dpr:devicePixelRatio,
  scroll:{x:scrollX,y:scrollY},documentId:performance.timeOrigin
@@ -229,14 +306,24 @@ function viewportControlSelectors(_root,{selector,credentials,scanLimit,targetLi
    const parent=node.parentElement;
    return !parent||getComputedStyle(parent).cursor!=="pointer";
  }
- const selectors=[];
- for(let i=0;i<scanLimit&&selectors.length<targetLimit&&performance.now()<until;i++){
+ const selectors=[],disclosed=[];
+ const expandedPanels=new Set([...document.querySelectorAll('[aria-expanded="true"][aria-controls]')]
+   .flatMap(node=>node.getAttribute("aria-controls").trim().split(/\s+/u)));
+ for(let i=0;i<scanLimit&&disclosed.length<targetLimit&&performance.now()<until;i++){
    const node=walker.nextNode();
    if(!node)break;
    if(!node.matches(selector)&&!pointerTarget(node))continue;
    if(node.closest(credentials))continue;
    const box=node.getBoundingClientRect();
-   if(box.width<=0||box.height<=0||box.left>=innerWidth||box.top>=innerHeight||box.right<=0||box.bottom<=0)continue;
+   const expanded=node.closest("details[open], [aria-expanded=true]");
+   // Expanded controlled panels may be siblings of their disclosure button.
+   let revealed=expanded&&expanded!==node;
+   if(!revealed&&expandedPanels.size){
+     for(let ancestor=node.parentElement;ancestor&&!revealed;ancestor=ancestor.parentElement)
+       revealed=expandedPanels.has(ancestor.id);
+   }
+   if(box.width<=0||box.height<=0||!revealed&&(box.left>=innerWidth||box.top>=innerHeight||box.right<=0||box.bottom<=0))continue;
+   if(!revealed&&selectors.length>=targetLimit)continue;
    if(!node.checkVisibility({visibilityProperty:true}))continue;
    // The locator snapshot walks its whole subtree before applying depth.
    const descendants=document.createTreeWalker(node,NodeFilter.SHOW_ALL);
@@ -248,9 +335,9 @@ function viewportControlSelectors(_root,{selector,credentials,scanLimit,targetLi
    let ancestor=node;
    for(;ancestor?.parentElement&&path.length<48;ancestor=ancestor.parentElement)
      path.push(":nth-child("+index(ancestor)+")");
-   if(ancestor===document.documentElement)selectors.push(":root > "+path.reverse().join(" > "));
+   if(ancestor===document.documentElement)(revealed?disclosed:selectors).push(":root > "+path.reverse().join(" > "));
  }
- return selectors;
+ return [...disclosed,...selectors].slice(0,targetLimit);
 }
 // Chromium's generated image page need not have an HTML accessibility snapshot.
 function enlargedImages(selector){
@@ -577,14 +664,28 @@ export function createSemanticObserver(page,fileTransfer=false,
    if(!entry||!proofCurrent(entry))return refuse("TARGET_NOT_FOUND","frame_unavailable");
    let base=entry.frame;
    if(within){
-     const container=entry.frame.getByRole(within.role,{name:within.name,exact:true});
+     const container=namedRole(entry.frame,within.role,within.name);
      const found=await bounded(container.count());
      if(found!==1)return refuse(found?"TARGET_AMBIGUOUS":"TARGET_NOT_FOUND",found?"scope_ambiguous":"scope_not_found",found);
      base=container;
    }
-   const locator=base.getByRole(role,{name,exact:true});
-   const total=await bounded(locator.count());
-   if(!total)return refuse("TARGET_NOT_FOUND","no_match");
+   const pattern=namePattern(name);
+   let locator=namedRole(base,role,name);
+   // Controls that carry the requested name, offered or not: a name shared with a control that is never offered (a
+   // credential or hidden field) is still not unique, so it is never resolved to the other one.
+   const named=await bounded(locator.count()).catch(()=>null);
+   // Ligature candidates need an exact normalized comparison against their actual ARIA name below.
+   const hasIcons=entry.frame.locator("span,i,[role=img]");
+   const iconRole=base.getByRole(role).filter({has:hasIcons});
+   const longestWord=normalizeTargetName(name).split(" ").reduce((a,b)=>a.length>=b.length?a:b,"");
+   const iconText=escapePattern(longestWord);
+   const iconCandidates=iconRole.and(base.getByRole(role,{name:new RegExp(iconText,"u")}));
+   locator=locator.or(iconCandidates);
+   if(role==="combobox"||role==="listbox")locator=locator.or(base.getByRole(role,{name:"",exact:true}));
+   const countCandidates=await bounded(locator.count());
+   if(countCandidates>128)return refuse("TARGET_AMBIGUOUS","candidate_limit",countCandidates);
+   let total=0;
+   if(!countCandidates)return refuse("TARGET_NOT_FOUND","no_match");
    let boxes;
    try{boxes=entry.count?await bounded(entry.locator.evaluateAll(credentialGeometry,caps.nodes)):[];}
    catch{return isolationUnavailable();}
@@ -593,9 +694,14 @@ export function createSemanticObserver(page,fileTransfer=false,
      release({refs});
      return result;
    };
+   // One lookup holds the page's reads, so it shares the observation budget; candidates left unread make the result
+   // undecided, never a unique match.
+   const lookupDeadline=performance.now()+snapshotBudgetMs;
+   let partial=false;
    try{
-   for(let index=0;index<Math.min(total,candidateLimit);index++){
-     const one=total===1?locator:locator.nth(index);
+   for(let index=0;index<countCandidates;index++){
+     if(performance.now()>=lookupDeadline){partial=true;break;}
+     const one=countCandidates===1?locator:locator.nth(index);
      const handle=await one.elementHandle({timeout:caps.timeout}).catch(()=>null);
      let retained=false;
      try{
@@ -613,15 +719,26 @@ export function createSemanticObserver(page,fileTransfer=false,
        // The caller supplies the name, and it was matched exactly: a name that comes from a credential field would
        // confirm a guess at its value, so such a control is never offered.
        if(boxes.length&&!detail?.safeName)continue;
-       const field=formFields.has(role)?await bounded(handle.evaluate(readControl,fieldArgs(name))).catch(()=>null):null;
-       const shownName=!formFields.has(role)||field?.name?clean(name):"";
+       const tree=await bounded(one.ariaSnapshotJSON({mode:"ai",depth:1,timeout:caps.timeout}));
+       const node=tree.find(node=>node.role===role);
+       if(!node)continue;
+       const rawName=node.name??"";
+       if(!await bounded(one.evaluate((node,expected)=>node===expected,handle,{timeout:caps.timeout})))continue;
+       const field=formFields.has(role)||role==="listbox"&&identity.tag==="select"?
+         await bounded(handle.evaluate(readControl,fieldArgs(rawName))).catch(()=>null):null;
+       const icons=pattern.test(rawName)?[]:await bounded(handle.evaluate(iconLigatures));
+       const fallback=!rawName&&field?.fallback;
+       if(normalizeTargetName(fallback||rawName,icons)!==normalizeTargetName(name))continue;
+       total++;
+       if(items.length>=candidateLimit)continue;
+       const shownName=!formFields.has(role)||field?.name?clean(rawName):"";
        const enabled=await bounded(handle.isEnabled()).catch(()=>true);
        const ref=randomUUID();
        items.push({role,depth:0,...frameField(entry.path),...(shownName?{name:shownName}:{}),box,
-         ...(field?.value!=null?{value:clean(field.value)}:{}),...(enabled?{}:{disabled:true}),ref});
+         ...(field?.value!=null?{value:clean(field.value)}:{}),...(fallback?{label_hint:fallback}:{}),...(enabled?{}:{disabled:true}),ref});
        refs.set(ref,{ref:"t"+index,frame:entry.frame,path:entry.path,version:entry.version,role,nameDigest:digest(name),
          link:role==="link"?linkDigest(identity.href):null,clickable:false,name:shownName,identity:{tag:identity.tag},
-         pinned:handle,locator:one,expectedName:name,documentId:identity.documentId});
+         pinned:handle,locator:one,expectedName:rawName,fallback,documentId:identity.documentId});
        retained=true;
      }finally{if(handle&&!retained)void handle.dispose().catch(()=>{});}
    }
@@ -632,11 +749,12 @@ export function createSemanticObserver(page,fileTransfer=false,
    // The frame that was searched is the frame that is still there, with the same document.
    if(!sameEntry(entry,after.entries.find(candidate=>candidate.frame===entry.frame)))return discard(isolationUnavailable());
    }catch(error){release({refs});throw error;}
-   if(!items.length)return discard(refuse("TARGET_NOT_FOUND","no_match"));
+   if(!items.length)return discard(partial?refuse("TARGET_AMBIGUOUS","lookup_deadline",total):refuse("TARGET_NOT_FOUND","no_match"));
    active={revision,observed,documentEpoch,refs,view:"target",items,frameRefs:new Map(),snapshotMs:0,depthLimit:0,visitLimit:0,
      dependencies:new Set([entry]),pointFrames:null,binding:null,expires:Date.now()+caps.ttlMs};
-   if(total>1){
-     return {status:"TARGET_AMBIGUOUS",data:{reason:"multiple_matches",revision,matches:items.length,candidates:items}};
+   // matches counts what is offered, never the controls that are withheld.
+   if(total>1||partial||named!==1&&named!==0){
+     return {status:"TARGET_AMBIGUOUS",data:{reason:partial?"lookup_deadline":"multiple_matches",revision,matches:items.length,candidates:items}};
    }
    return {status:"OK",data:{...observed,revision,view:"target",items,truncated:false,next_cursor:null,matches:1,
      counts:{items:1,credential_fields:count},credential_fields:count}};
@@ -895,7 +1013,7 @@ export function createSemanticObserver(page,fileTransfer=false,
            const text=form?"":clean(generic?detail?.text:safeRaw||!node.box?node.text:"");
            const item={role,depth,...frameField(path),...(name?{name}:{}),...(text?{text}:{}),
              ...(actionable&&box?{box}:{}),...(generic?{clickable:true}:{}),
-             ...(unnamed&&detail?.label?{label_hint:clean(detail.label).slice(0,120)}:{}),
+             ...(unnamed&&(field?.fallback||detail?.label)?{label_hint:clean(field?.fallback||detail.label).slice(0,120)}:{}),
              ...(field?.value!=null?{value:clean(field.value)}:{})};
            for(const flag of flags)if(typeof node[flag]==="boolean"||(["checked","pressed"].includes(flag)&&node[flag]==="mixed"))
              item[flag]=node[flag];
@@ -973,7 +1091,7 @@ export function createSemanticObserver(page,fileTransfer=false,
        return row<otherRow||row===otherRow&&item.box.x<other.box.x;
      };
      const anchored=placed.map(item=>{
-       const at=natives.findIndex(native=>lower(item,native));
+       const at=natives.findIndex(native=>native.box&&lower(item,native));
        return {item,at:at===-1?natives.length:at};
      }).sort((left,right)=>left.at-right.at);
      let next=0;
@@ -1108,7 +1226,8 @@ export function createSemanticObserver(page,fileTransfer=false,
      // Start at the parent to keep role queries bounded on large tables.
      const parent=locator.locator("xpath=..");
      const root=await parent.count()===1?parent:(selected.path.length?frame:page);
-     return await locator.and(root.getByRole(selected.role,{name:selected.expectedName,exact:true})).count()===1;
+     if(await locator.and(root.getByRole(selected.role,{name:selected.expectedName,exact:true})).count()!==1)return false;
+     return !selected.fallback||(await element.evaluate(readControl,controlValueOptions))?.fallback===selected.fallback;
    };
    const stillCurrent=async()=>valid()&&!(await protectedView()).denial&&
      await sameElement().catch(()=>false)&&valid();
@@ -1205,10 +1324,10 @@ export function createSemanticObserver(page,fileTransfer=false,
          ...(!clickable&&!interactive.has(role)?{capture_only:true}:{})};
        const matchesLink=href=>selected.link!==null&&linkDigest(href)===selected.link;
        if(useElement)return await useElement({...target,data,matchesLink});
-       if(formFields.has(role)){
-         const detail=await element.evaluate(readControl,controlValueOptions).catch(()=>null);
+       if(formFields.has(role)||role==="listbox"&&selected.identity?.tag==="select"){
+         const detail=await element.evaluate(readControl,{...controlValueOptions,options:true}).catch(()=>null);
          if(!await stillCurrent())return staleNow();
-         if(detail?.value!=null)data.value=clean(detail.value);
+         addControlDetails(data,detail,selected);
        }
        return {status:"OK",data};
      }finally{await element.dispose();}
@@ -1264,9 +1383,9 @@ export function createSemanticObserver(page,fileTransfer=false,
      const matchesLink=href=>selected.link!==null&&linkDigest(href)===selected.link;
      if(useElement)return await useElement({data,element,locator,frame,stillCurrent,matchesLink});
      if(formFields.has(node.role)){
-       const detail=await element.evaluate(readControl,controlValueOptions).catch(()=>null);
+       const detail=await element.evaluate(readControl,{...controlValueOptions,options:true}).catch(()=>null);
        if(!await stillCurrent())return staleNow();
-       if(detail?.value!=null)data.value=clean(detail.value);
+       addControlDetails(data,detail,selected);
      }
      return {status:"OK",data};
    }catch(error){
@@ -1282,6 +1401,7 @@ export function createSemanticObserver(page,fileTransfer=false,
    if(!valid())return stalePoint(!state?(lastCause??"not_observed"):
      state.revision!==revision?"superseded":Date.now()>=state.expires?"expired":
      state.documentEpoch!==epoch?"document_changed":"scope_changed");
+   if(state.view==="target")return stalePoint("viewport_observation_required");
    if(!await current())return stalePoint("viewport_changed");
    const source={x,y},points=to?[source,to]:[source];
    if(points.some(point=>!coversPoint({x:0,y:0,...binding.viewport},point)))return {status:"INVALID_INPUT"};

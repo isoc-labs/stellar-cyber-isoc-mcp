@@ -29,14 +29,14 @@ document.getElementById("checkout").onclick=()=>window.checkouts++;
 for(const b of document.querySelectorAll("[data-i]"))b.onclick=()=>window.hits.push(b.dataset.i);
 </script>`;
 
-async function withPage(body,{source=html}={}){
+async function withPage(body,{source=html,options={}}={}){
  const server=createServer((request,response)=>{response.writeHead(200,{"content-type":"text/html"});response.end(source);});
  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
  const origin="http://127.0.0.1:"+server.address().port;
  const browser=await chromium.launch({headless:true,chromiumSandbox:true});
  try{
   const page=await (await browser.newContext({viewport:{width:1280,height:720},serviceWorkers:"block"})).newPage();
-  const ui=createBrowserNavigation(page,origin,async()=>({authenticated:true}),{effectGate:createEffectGate()});
+  const ui=createBrowserNavigation(page,origin,async()=>({authenticated:true}),{effectGate:createEffectGate(),...options});
   await page.goto(origin+"/");
   await body({page,ui});
  }finally{await browser.close();server.close();}
@@ -233,4 +233,17 @@ test("a refusal from a batch lookup lists plain candidates and more than eight m
    assert.deepEqual(Object.keys(candidate).sort(),["name","ref","role"],"batch candidates carry no box or value");
   }
  },{source});
+});
+
+test("a target lookup over many candidates stops at the observation budget and never reports a unique match",async()=>{
+ const crowd=`<!doctype html><meta charset=utf-8><title>crowd</title><body>${Array.from({length:128},(_,index)=>
+  `<div><span>${"x".repeat(200)}</span><button type="button" data-i="c${index}">Same <i>${index}</i></button></div>`).join("")}`;
+ await withPage(async({ui})=>{
+  const started=performance.now();
+  const found=await ui.observe({view:"target",target:{role:"button",name:"Same 0"}});
+  const elapsed=performance.now()-started;
+  assert.ok(elapsed<1000+2*2000+1500,"lookup took "+elapsed+" ms");
+  if(found.data?.reason==="lookup_deadline")assert.equal(found.status,"TARGET_AMBIGUOUS");
+  else assert.equal(found.status,"OK",JSON.stringify(found).slice(0,300));
+ },{source:crowd,options:{snapshotBudgetMs:1000}});
 });

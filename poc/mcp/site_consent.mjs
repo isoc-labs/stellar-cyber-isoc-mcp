@@ -38,48 +38,71 @@ export function createSiteConsent({origin,session,page,escape,validate,sites,pre
    "<p>Use your own invitation code here. Never enter the target site's password on this page.</p>");
   return null;
  }
+ const refusalReasons=new Set(["AUTH_REQUIRED","LIMIT_EXCEEDED","OUTCOME_UNKNOWN","SITE_BUSY","SITE_UNAVAILABLE","VIEWER_UNAVAILABLE"]);
+ const unavailable=(res,reason)=>page(res,"<h1>Site unavailable</h1><p>"+reason+"</p>",409);
  const ready=(res,site)=>page(res,"<h1>"+escape(site.alias)+" is already signed in</h1><p>"+escape(site.origin)+
   "</p><p>Your assistant can continue now. You can close this tab.</p>");
- async function openTicket(req,res,owner,request,scope){
-  if(!token(request)||!sites.has(owner.member,request))return res.sendStatus(404);
+ async function openTicket(req,res,owner,request,scope,directSite){
+  const showCurrent=async id=>{
+   if(session(req)?.key!==owner.key)return res.sendStatus(401);
+   const again=await sites.activate(owner.member,id,scope,{viewer:true});
+   if(session(req)?.key!==owner.key)return res.sendStatus(401);
+   const known=again?.login_url;
+   if(known&&!new URL(known).searchParams.has("request"))return res.redirect(303,known);
+   const record=registry.select(owner.member,id).site;
+   if(record?.site_id===id&&again?.auth_state==="ready"&&again.control!=="human")return ready(res,record);
+   return unavailable(res,refusalReasons.has(again?.status)?again.status:"VIEWER_UNAVAILABLE");
+  };
+  if(!token(request))return res.sendStatus(404);
   const saved=sites.ticket(owner.member,request);
-  if(!saved)return res.sendStatus(404);
+  if(!saved)return directSite?showCurrent(directSite):res.sendStatus(404);
   let stage="prepare";
   try{
    const profile=await registry.prepare(saved);
    if(session(req)?.key!==owner.key)return res.sendStatus(401);
    stage="begin";
-   let viewerUrl;
+   let viewerUrl,viewerSignal;
    const site=sites.begin(owner.member,request,profile,options=>prepare({
-    ...options,owner:owner.member,onViewer:url=>{viewerUrl=url;if(options.onViewer)options.onViewer(url);else sites.viewer(owner.member,saved.site_id,url);}
+    ...options,owner:owner.member,onViewer:(url,signal)=>{viewerUrl=url;viewerSignal=signal;options.onViewer?.(url,signal);}
    }));
    if(!site){
-    // A second tab or a double click: the first request already opened this sign-in, so show that viewer.
-    const again=await sites.activate(owner.member,saved.site_id,scope);
-    const known=again?.login_url;
-    if(known&&!new URL(known).searchParams.get("request")&&session(req)?.key===owner.key)return res.redirect(303,known);
-    return res.sendStatus(404);
+    // Another direct request consumed the ticket while this one was preparing the profile.
+    return showCurrent(saved.site_id);
    }
    stage="binding";
-   if(!await site.binding||!viewerUrl||session(req)?.key!==owner.key){
-    await site.cancel();
-    return res.sendStatus(401);
-   }
-   stage="restoration";
-   if((await site.restoration)===true)return ready(res,saved);
-   return res.redirect(303,viewerUrl);
+   const aborted=Promise.withResolvers();
+   const cancelWait=()=>aborted.resolve(null);
+   const bounded=promise=>site.signal?.aborted?null:Promise.race([promise,aborted.promise]);
+   site.signal?.addEventListener("abort",cancelWait,{once:true});
+   try{
+    const binding=await bounded(site.binding);
+    if(session(req)?.key!==owner.key){
+     void site.cancel();
+     return res.sendStatus(401);
+    }
+    stage="restoration";
+    const restored=await bounded(site.restoration);
+    if(session(req)?.key!==owner.key)return res.sendStatus(401);
+    if(restored===true)return ready(res,saved);
+    if(!binding||!viewerUrl||viewerSignal?.aborted){
+     void site.cancel();
+     return unavailable(res,"VIEWER_UNAVAILABLE");
+    }
+    return res.redirect(303,viewerUrl);
+   }finally{site.signal?.removeEventListener("abort",cancelWait);}
   }catch(error){failed(stage,error);return page(res,"<h1>Site could not be opened</h1><p>Check the HTTPS origin and certificate.</p>",400);}
  }
  async function openSite(req,res,owner,siteId,scope){
   const site=registry.select(owner.member,siteId).site;
   if(site?.site_id!==siteId)return res.sendStatus(404);
-  const activated=await sites.activate(owner.member,siteId,scope);
+  const activated=await sites.activate(owner.member,siteId,scope,{viewer:true});
   if(session(req)?.key!==owner.key)return res.sendStatus(401);
   // A hand-over keeps the site signed in but gives the person the browser: show them the viewer, not "already signed in".
   if(activated?.auth_state==="ready"&&activated.control!=="human")return ready(res,site);
-  if(!activated?.login_url)return page(res,"<h1>Site unavailable</h1><p>"+escape(activated?.status??"CONNECT_VIA_ASSISTANT")+"</p>",409);
+  if(!activated?.login_url)return unavailable(res,refusalReasons.has(activated?.status)?activated.status:
+   activated?.status==="OK"?"VIEWER_UNAVAILABLE":"CONNECT_VIA_ASSISTANT");
   const request=new URL(activated.login_url).searchParams.get("request");
-  return request?openTicket(req,res,owner,request,scope):res.redirect(303,activated.login_url);
+  return request?openTicket(req,res,owner,request,scope,siteId):res.redirect(303,activated.login_url);
  }
  router.get("/",async(req,res)=>{
   if(registry){

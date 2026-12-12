@@ -710,6 +710,22 @@ test("UB10 universal native download variants and upload fidelity on two applica
    const large=await ui.navigate({surface:"page",path:app.cfg.base+"/transfer/large"});
    const item=large.data.downloads?.[0];
    assert.equal(item?.bytes,51*1024*1024);
+   if(revision==="a"){
+     const {handlers}=await createReadMcpServer(binding.proof,{browserUi:ui,
+       browserControlAvailable:binding.browserControlAvailable,readArtifact:binding.readArtifact});
+     const fetchChunk=async offset=>{
+       const result=await handlers.callTool({params:{name:"artifact_fetch",arguments:{id:item.id,offset}}},{});
+       assert.equal(result.isError,false);
+       return JSON.parse(result.content[1].text);
+     };
+     // The first and final responses keep the same opaque chunk format.
+     const first=await fetchChunk(0);
+     assert.equal(first.transfer_complete,false);
+     const lastOffset=item.bytes-first.chunk_bytes;
+     const last=await fetchChunk(lastOffset);
+     assert.equal(last.transfer_complete,true);
+     assert.equal((await fetchChunk(lastOffset)).chunk_sha256,last.chunk_sha256);
+   }
    const stage={upload_id:randomUUID(),name:item.name,mime_type:item.mime_type,
      total_bytes:item.bytes,sha256:item.sha256};
    let staged;
@@ -2079,4 +2095,119 @@ test("C15 observes native sign-out without sending upstream traffic while idle",
      assert.equal(binding.browserControlAvailable(),false);
    }finally{await binding.dispose();}
  }
+});
+
+test("C21 compact projection, point basis and capture limits on nested browser content",{timeout:60000},async t=>{
+ const app=await startApp("a");
+ t.after(()=>app.close());
+ const artifacts=createSessionArtifacts({origin:app.origin,verify:async()=>({authenticated:true}),evictDelivered:true});
+ t.after(()=>artifacts.close());
+ const session=await openSession(app,{artifacts});
+ t.after(()=>session.close());
+ const {page,ui}=session;
+ await page.goto(app.origin+"/");
+ await page.setContent(`
+   <h1>Workspace</h1>
+   <nav aria-label="Actions" style="height:150px;overflow:auto">
+     <ul role="menu"><li role="none"><button role="menuitem">First action</button>
+       <ul role="menu"><li role="menuitem">Nested action</li></ul>
+     </li></ul>
+     <div style="cursor:pointer;width:130px;height:30px" onclick="this.dataset.used='yes'">Expand details</div>
+     ${"<p>Scroll entry</p>".repeat(180)}
+   </nav>
+   <iframe srcdoc="<h2>Embedded panel</h2><button>Frame action</button>"></iframe>
+ `);
+ const compact=await ui.observe({view:"compact"});
+ assert.equal(compact.status,"OK",JSON.stringify(compact));
+ assert.ok(compact.data.items.some(item=>item.name==="Workspace"));
+ let current=compact;
+ let pointer=current.data.items.find(item=>item.clickable&&item.text==="Expand details");
+ for(let count=0;!pointer&&current.data.next_cursor&&count<5;count++){
+   current=await ui.observe({view:"compact",cursor:current.data.next_cursor});
+   assert.equal(current.status,"OK",JSON.stringify(current));
+   pointer=current.data.items.find(item=>item.clickable&&item.text==="Expand details");
+ }
+ assert.ok(pointer);
+ const target=await ui.observe({view:"target",target:{role:"menuitem",name:"First action"}});
+ assert.equal(target.status,"OK",JSON.stringify(target));
+ const point=await ui.act_point({kind:"click",revision:target.data.revision,x:20,y:60});
+ assert.equal(point.data?.reason,"viewport_observation_required");
+ const ids=[];
+ for(let index=0;index<8;index++){
+   const capture=await ui.capture({kind:"viewport"});
+   assert.equal(capture.status,"OK",JSON.stringify(capture));
+   ids.push(capture.data.id);
+   assert.equal((await artifacts.read(capture.data.id)).status,"OK");
+ }
+ assert.equal((await artifacts.read(ids[0])).status,"OK");
+ const ninth=await ui.capture({kind:"viewport"});
+ assert.deepEqual(ninth.data.evicted_artifact_ids,[ids[1]]);
+ await page.locator("body").evaluate(body=>{body.style.minHeight="20000px";});
+ const oversized=await ui.capture({kind:"full_page"});
+ assert.equal(oversized.status,"CAPTURE_LIMIT");
+ assert.ok(oversized.data.height_pixels>=20000);
+ assert.equal(oversized.data.max_tiles,12);
+});
+
+test("C21 site switching preserves live page IDs and reads wait for Chromium navigation",{timeout:60000},async t=>{
+ const resource="https://service.test/mcp",member="fixture",owner="connection";
+ const opens=[];
+ for(const [variant,host] of [["a","127.0.0.1"],["b","127.0.0.2"]]){
+   const app=await startApp(variant,undefined,{host});
+   t.after(()=>app.close());
+   const session=await openSession(app);
+   t.after(()=>session.close());
+   opens.push({app,session,profile:{site_id:randomUUID(),alias:variant,origin:app.origin,kind:"generic",generic:true},page:randomUUID()});
+   await session.page.goto(app.origin+app.cfg.start);
+ }
+ const records=opens.map(entry=>entry.profile);
+ const registry={list:()=>records,changing:()=>false,select:(_member,id)=>{
+   const site=records.find(record=>record.site_id===id);
+   return site?{status:"OK",site}:{status:"SITE_UNAVAILABLE"};
+ }};
+ const workspace=createBrowserWorkspace({owner,member,resource,registry});
+ t.after(()=>workspace.close());
+ for(const {profile,page,session} of opens){
+   const {login_url}=await workspace.registered.activate(profile.site_id);
+   const opened=workspace.beginSite({connection:owner,member,profile,request:new URL(login_url).searchParams.get("request"),
+     prepare:()=>({browserControlAvailable:()=>!session.page.isClosed(),ui:session.ui,
+       listPages:()=>session.page.isClosed()?[]:[{id:page,ui:session.ui}],dispose:async()=>{}})});
+   assert.equal(await opened.verify(),true);
+ }
+ const [first,second]=opens;
+ const primary=workspace.resolve(first.profile.site_id,first.page,true).site;
+ const {server}=await createReadMcpServer(null,{workspace,primarySite:primary,browserUi:first.session.ui,
+   browserControlAvailable:()=>true});
+ const [clientSide,serverSide]=InMemoryTransport.createLinkedPair();
+ const client=new Client({name:"c21-switch",version:"1"});
+ t.after(async()=>{await client.close();await server.close();});
+ await server.connect(serverSide);
+ await client.connect(clientSide);
+ const call=async(name,args)=>JSON.parse((await client.callTool({name,arguments:args})).content[0].text);
+ for(const {profile} of [first,second,first])
+   assert.equal((await call("site_login",{site_id:profile.site_id})).auth_state,"ready");
+ const held=Promise.withResolvers(),release=Promise.withResolvers();
+ const path=first.app.cfg.start+"?c21=1";
+ await first.session.page.route(first.app.origin+path,async route=>{
+   held.resolve();
+   await release.promise;
+   await route.continue();
+ });
+ const navigating=call("browser_navigate",{page_id:first.page,surface:"page",path});
+ await held.promise;
+ const reading=call("browser_observe",{page_id:first.page,view:"compact"});
+ try{
+   const busy=await call("browser_navigate",{page_id:first.page,surface:"page",path:first.app.cfg.start});
+   assert.equal(busy.status,"BROWSER_BUSY");
+   assert.match(busy.data.hint,/reobserve/u);
+ }finally{release.resolve();}
+ assert.equal((await navigating).status,"OK");
+ const result=await reading;
+ assert.equal(result.status,"OK",JSON.stringify(result));
+ assert.equal(result.page_id,first.page);
+ assert.equal(new URL(first.session.page.url()).search,"?c21=1");
+ await first.session.page.close();
+ const status=await call("auth_status",{site_id:first.profile.site_id});
+ assert.equal(status.auth_state,"unavailable");
+ assert.equal(status.session_state,"unavailable");
 });

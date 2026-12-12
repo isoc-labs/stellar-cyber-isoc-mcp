@@ -296,7 +296,7 @@ export function createBrowserMcpServer(proof,{name="isoc-native-session-poc",log
      content_kind:"file",offset_unit:"bytes",filename,mime_type:read.mimeType,
      total_bytes:summary.bytes,revision:summary.sha256,chunk_bytes:chunk.length,truncated:!chunk.complete,
      payload_filename:whole?filename:filename+"."+(summary.sha256===undefined?"":summary.sha256+".")+chunk.offset+".bin",
-     payload_kind:whole?"complete_file":"byte_chunk",payload_complete:whole,is_final_chunk:chunk.complete,transfer_complete:whole,
+     payload_kind:whole?"complete_file":"byte_chunk",payload_complete:whole,is_final_chunk:chunk.complete,transfer_complete:chunk.complete,
      chunk_limit_bytes:limit,
      continuation:chunk.next_offset===null?null:{id,offset:chunk.next_offset,revision:summary.sha256},
      resource_uri:resource.uri};
@@ -340,7 +340,13 @@ export function createBrowserMcpServer(proof,{name="isoc-native-session-poc",log
            if(Buffer.isBuffer(result.image))result.image.fill(0);
            result={status:"AUTH_REQUIRED"};
          }
-       }catch{result={status:"BROWSER_UNAVAILABLE"};}
+       }catch{
+         // An observation that threw on a live browser is a projection failure the client can retry; a browser that
+         // is gone is reported as such, so the client recovers the browser instead of observing again.
+         const live=generic&&["observe","snapshot"].includes(browserTool.operation)&&
+           await Promise.resolve().then(()=>browserControlAvailable()).then(value=>value===true,()=>false);
+         result=live?{status:"OBSERVATION_FAILED",data:{reason:"projection_failed"}}:{status:"BROWSER_UNAVAILABLE"};
+       }
      }
      const reason=browserOutcomeReason(browserTool.name,result.status,result.data?.reason);
      try{onAudit({request_id:randomUUID(),timestamp:new Date().toISOString(),tool:browserTool.name,operation:null,
@@ -535,7 +541,7 @@ function workspaceHandlers({workspace,primarySite,local,closeWorkspaceSite,onAud
      if(Object.keys(input).length||page_id!==undefined)return toolResult({status:"INVALID_INPUT"});
      return closeSite(site_id,"closed_by_request");
    }
-   const routeByPage=page_id!==undefined&&site_id===undefined&&workspace.resolve(undefined,page_id,true);
+   const routeByPage=page_id!==undefined&&site_id===undefined&&workspace.resolve(undefined,page_id,true,name==="browser_navigate");
    if(page_id!==undefined&&site_id===undefined&&!routeByPage)
      return toolResult({status:typeof page_id==="string"?"ROUTE_UNAVAILABLE":"INVALID_INPUT"});
    const registeredPage=routeByPage&&!routeByPage.site.publicContext?routeByPage.site.id:null;
@@ -651,7 +657,10 @@ function workspaceHandlers({workspace,primarySite,local,closeWorkspaceSite,onAud
    const {site_id,page_id,...input}=args;
    if(site_id!==undefined&&(typeof site_id!=="string"||site_id.length>siteAliasLimit)||
       page_id!==undefined&&(kind!=="page"||typeof page_id!=="string"))return toolResult({status:"INVALID_INPUT"});
-   const selected=registered.select(site_id);
+   // A page id already identifies a site in this connection. An explicit site selector still has to match it.
+   const pageRoute=site_id===undefined&&page_id!==undefined?workspace.resolve(undefined,page_id,true,true):null;
+   if(site_id===undefined&&page_id!==undefined&&!pageRoute)return toolResult({status:"ROUTE_UNAVAILABLE"});
+   const selected=registered.select(site_id??pageRoute?.site.id);
    if(selected.status!=="OK"){
      if(publicContext&&site_id===undefined&&!registered.list().some(site=>site.active)){
        if(["artifact_fetch","artifact_view"].includes(name))return toolResult({status:"ARTIFACT_UNAVAILABLE"});
@@ -719,7 +728,10 @@ function workspaceHandlers({workspace,primarySite,local,closeWorkspaceSite,onAud
    const unavailable=()=>toolResult(implicit?{status:"ROUTE_UNAVAILABLE"}:{status:"ROUTE_UNAVAILABLE",site_id:id});
    if(current.control==="human"&&(kind==="page"||name==="file_put"))
      return toolResult({status:"HUMAN_CONTROL",...(implicit?{}:{site_id:id}),control_url:registered.loginLink(id)});
-   if(current.auth_state!=="ready"){
+   if(current.auth_state!=="ready"&&!(current.auth_state==="unavailable"&&name==="browser_navigate"&&
+       workspace.resolve(id,page_id,true,true)?.recovering)){
+     if(current.auth_state==="unavailable")return toolResult({status:"ROUTE_UNAVAILABLE",site_id:id,
+       ...(workspace.resolve(id,page_id,true,true)?.recovering?{action:"NAVIGATE_TO_APPROVED_SITE"}:{})});
      if(kind!=="page"||implicit&&primarySite?.reason&&primarySite?.reason!=="closed_expired"&&
         !(workspace.canRestore&&["closed_idle","closed_by_request"].includes(primarySite.reason)))
        return unavailable();

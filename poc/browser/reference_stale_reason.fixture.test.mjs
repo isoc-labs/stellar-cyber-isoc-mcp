@@ -120,7 +120,8 @@ test("an observation requested while a reference is being resolved is refused as
    const next=ui.observe({view:"interactive"});
    const [clicked,observed]=await Promise.all([pending,next]);
    assert.equal(clicked.status,"OK",JSON.stringify(clicked));
-   assert.equal(observed.status,"BROWSER_BUSY");
+   // The observation waits for the action instead of replacing the observation the reference names.
+   assert.equal(observed.status,"OK",JSON.stringify(observed).slice(0,200));
    assert.equal(await page.evaluate(()=>window.analysis),1);
  });
 });

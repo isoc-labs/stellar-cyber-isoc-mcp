@@ -37,7 +37,10 @@ function makeStore(t,limits){
 async function measure(t,idle,absolute,{shareDelays=[30*minute,4*minute,9*minute,14*minute,20*minute]}={}){
  t.mock.timers.enable({apis:["Date","setTimeout"]});
  const {store}=makeStore(t,{...fileLimits,ttl:idle*minute,maxLifetime:absolute*minute});
- const lost=new Set(),events=[];
+ // A capture the store evicted and named in a later capture's result was announced to the client (C-07); only an
+ // eviction nobody was told about is a loss.
+ const lost=new Set(),announced=new Set(),events=[];
+ let announcedLost=0;
  const peaks={captureItems:0,captureBytes:0,items:0,bytes:0};
  let rejections=0;
  const add=(time,run)=>events.push({time,run});
@@ -45,7 +48,10 @@ async function measure(t,idle,absolute,{shareDelays=[30*minute,4*minute,9*minute
    const captureIndex=i;
    const size=Math.round([0.1,0.75,2,1.5,0.5][i%5]*MiB);
    let id;
-   const read=async()=>{if(!id||(await store.read(id)).status!=="OK")lost.add("capture "+captureIndex);};
+   const read=async()=>{
+     if(id&&(await store.read(id)).status==="OK")return;
+     if(id&&announced.has(id))announcedLost++;else lost.add("capture "+captureIndex);
+   };
    add(time,async()=>{
      const bytes=Buffer.alloc(size);
      png.copy(bytes);
@@ -53,6 +59,7 @@ async function measure(t,idle,absolute,{shareDelays=[30*minute,4*minute,9*minute
      if(result.status==="ARTIFACT_LIMIT")rejections++;
      else assert.equal(result.status,"OK");
      id=result.data?.id;
+     for(const evicted of result.data?.evicted_artifact_ids??[])announced.add(evicted);
      await read();
    });
    const share=time+(i===0||i===6?shareDelays[0]:shareDelays[1+i%(shareDelays.length-1)]);
@@ -97,7 +104,7 @@ async function measure(t,idle,absolute,{shareDelays=[30*minute,4*minute,9*minute
  }
  assert.equal(files.size,0);
  assert.equal(pending,null);
- return {idle,absolute,lost:lost.size,...peaks,rejections};
+ return {idle,absolute,lost:lost.size,announced_lost:announcedLost,...peaks,rejections};
 }
 
 test("measure bounded artifact lifetime over a 60-minute workflow",async t=>{

@@ -300,7 +300,7 @@ export async function openBrowserBinding({origin,pin,connectAddress,nativeCertif
      try{await onRestoreResult?.(restored?{outcome:"RESTORED"}:{outcome:"FAILED",reason});}catch{}
      if(restored||signal?.aborted)requireActive();
    }
-   const reauthenticate=async verify=>{
+   const reauthenticate=async (verify,onViewerSignal)=>{
    requireActive();
    if(!binding.beginReauthentication())throw Error("Native reauthentication unavailable");
    mode="HUMAN";
@@ -323,6 +323,7 @@ export async function openBrowserBinding({origin,pin,connectAddress,nativeCertif
      throw Error("Native reauthentication cancelled");
    }
    human=channel;
+   onViewerSignal?.(channel.signal);
    return channel.url;
  };
  return universal&&typeof attachReauthentication==="function"?Object.freeze({...binding,reauthenticate}):binding;

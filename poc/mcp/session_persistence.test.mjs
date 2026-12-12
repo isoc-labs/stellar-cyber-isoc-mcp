@@ -388,6 +388,20 @@ test("C19 registered control links select their own connection and hard revocati
    assert.equal(await attempt.verify(),true);
    assert.equal((await b.call("site_login")).auth_state,"ready");
    assert.equal(prepareCount,1);
+   assert.equal((await b.call("site_close")).status,"OK");
+   saved=undefined;
+   const deferred=await b.call("site_login");
+   const bScope=new URL(deferred.login_url).searchParams.get("workspace");
+   const pending=await sites.activate("alice",record.site_id,bScope);
+   const viewer=origin+"/native-login/"+randomUUID()+"/";
+   const signIn=sites.begin("alice",new URL(pending.login_url).searchParams.get("request"),record,options=>{
+     options.onViewer(viewer);
+     return binding();
+   });
+   await signIn.binding;
+   assert.equal((await sites.activate("alice",record.site_id,bScope)).login_url,viewer);
+   assert.equal(await sites.activate("bob",record.site_id,bScope),undefined);
+   assert.equal(await signIn.verify(),true);
    const aPage=(await a.call("browser_snapshot")).data.page,bPage=(await b.call("browser_snapshot")).data.page;
    assert.notEqual(aPage,bPage);
    assert.equal((await a.call("browser_snapshot",{site_id:record.site_id,page_id:bPage})).status,"ROUTE_UNAVAILABLE");
@@ -399,7 +413,7 @@ test("C19 registered control links select their own connection and hard revocati
    assert.equal(await sites.activate("bob",record.site_id,scope),undefined);
    assert.equal((await a.call("browser_snapshot")).data.page,aPage);
    await h.revoke(a.refresh_token);
-   await until(()=>disposed===2,"hard revoke closes both registered browsers");
+   await until(()=>disposed===3,"hard revoke closes both registered browsers");
    assert.equal((await b.call("auth_status")).active,false);
  }finally{await h.gateway.close();}
 });
