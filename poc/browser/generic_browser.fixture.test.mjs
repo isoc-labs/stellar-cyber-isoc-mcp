@@ -1465,11 +1465,12 @@ test("UB14 registered native login survives idle and workspace restart and nativ
  const registry=createSiteRegistry({directory:join(directory,"registry"),dpPolicy:{validateSite},identity:()=>member});
  const {sites:[record]}=await registry.add(member,[{kind:"generic",origin:app.origin}]);
  const stateDirectory=join(directory,"state");
- let workspace,viewer,client,server,primary;
+ let workspace,peer,viewer,client,server,primary;
+ const siteOwners=new Map();
  t.after(async()=>{
    await client?.close();
    await server?.close();
-   await workspace?.close();
+   await Promise.all([workspace?.close(),peer?.close()]);
    await app.close();
    await rm(directory,{recursive:true,force:true});
  });
@@ -1487,13 +1488,17 @@ test("UB14 registered native login survives idle and workspace restart and nativ
  async function freshWorkspace(){
    const sessionPersistence=await openSessionPersistence({directory:stateDirectory,registry,memberIds:()=>[member],
      periodicMs:30000,maxAgeMs:60000});
-   workspace=createBrowserWorkspace({owner,member,resource,registry,sessionPersistence,prepareRegistered:prepare,siteLifecycle:true});
+   const shared={member,resource,registry,sessionPersistence,prepareRegistered:prepare,siteLifecycle:true,siteOwners};
+   workspace=createBrowserWorkspace({owner,...shared});
+   peer=createBrowserWorkspace({owner:"fixture-peer",...shared});
  }
  await freshWorkspace();
  const activation=await workspace.registered.activate(record.site_id);
  const opened=workspace.beginSite({connection:owner,member,request:new URL(activation.login_url).searchParams.get("request"),
    profile:await registry.prepare(record),prepare});
  assert.ok(await opened.binding);
+ assert.deepEqual(await peer.registered.activate(record.site_id),
+   {status:"SITE_BUSY",site_id:record.site_id,reason:"LOGIN_IN_PROGRESS"});
  await viewer.page.locator('input[name="answer"]').fill("fixture-password");
  await viewer.page.getByRole("button",{name:"Continue"}).click();
  await viewer.page.getByRole("heading",{name:"Verification code"}).waitFor();
@@ -1536,9 +1541,23 @@ test("UB14 registered native login survives idle and workspace restart and nativ
 
  primary=workspace.resolve(record.site_id,undefined,false).site;
  await reconnect();
- assert.equal(await viewer.page.evaluate(async()=> (await fetch("/fixture-logout",{method:"POST"})).status),204);
+ const aPage=viewer.page;
+ assert.equal((await peer.registered.activate(record.site_id)).auth_state,"ready");
+ const bPage=viewer.page;
+ assert.notEqual(aPage,bPage);
+ assert.equal(aPage.isClosed(),false);
+ assert.equal(app.state.completedSignIns,1);
+ const bBinding=await peer.resolve(record.site_id,undefined,false).site.binding;
+ const aNavigation=await call("browser_navigate",{site_id:record.site_id,surface:"page",path:"/inventory?connection=a"});
+ assert.equal(aNavigation.status,"OK");
+ assert.equal(new URL(aPage.url()).search,"?connection=a");
+ assert.equal(new URL(bPage.url()).search,"");
+ assert.equal(bBinding.browserControlAvailable(),true);
+ assert.equal(await aPage.evaluate(async()=> (await fetch("/fixture-logout",{method:"POST"})).status),204);
  assert.equal((await call("logout",{site_id:record.site_id})).status,"OK");
  assert.deepEqual(await files(),[]);
+ assert.equal(bPage.isClosed(),true);
+ assert.equal(peer.authStatus(record.site_id).state,"closed_logout");
  const signedOut=await call("browser_navigate",{site_id:record.site_id,surface:"page",path:"/inventory"});
  assert.equal(signedOut.status,"AUTH_REQUIRED");
  assert.ok(signedOut.login_url);

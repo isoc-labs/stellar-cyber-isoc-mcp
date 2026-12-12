@@ -92,11 +92,16 @@ for(const reason of ["disconnect","shutdown","revocation"]){
  test("supersession does not allocate after "+reason,async t=>{
    let allocations=0,release,cleanupEntered,authorized=true;
    const cleaning=new Promise(resolve=>{cleanupEntered=resolve;});
-   const {h,send}=await fixture(t,{authorize:async()=>authorized?"owner":null,createBinding:async()=>{
-     const first=++allocations===1;
-     return {proof:{},dispose:async()=>{
-       if(first){cleanupEntered();await new Promise(resolve=>{release=resolve;});}
-     }};
+   // At the per-connection bound the old session is closed to make room; the replacement joins the
+   // connection's binding and never allocates one, whatever ends the request while the old session closes.
+   let servers=0;
+   const {h,send}=await fixture(t,{maxSessionsPerOwner:1,authorize:async()=>authorized?"owner":null,createBinding:async()=>{
+     ++allocations;return {proof:{},dispose:async()=>{}};
+   },createProductMcpServer:async()=>{
+     const first=++servers===1;let blocked=false;
+     return {server:{connect:async()=>{},close:async()=>{
+       if(first&&!blocked){blocked=true;cleanupEntered();await new Promise(resolve=>{release=resolve;});}
+     }},gateway:{close(){}}};
    }});
    try{
      await send({method:"initialize"}).done;
@@ -129,16 +134,16 @@ test("the private HTTP listener passes the configured browser operation deadline
  }finally{await h.close();}
 });
 
-test("session diagnostics name only initialization, supersession and closure",async t=>{
+test("session diagnostics name only initialization, making room and closure",async t=>{
  const events=[];
- const {h,send}=await fixture(t,{onReject:event=>events.push(event)});
+ const {h,send}=await fixture(t,{maxSessionsPerOwner:1,onReject:event=>events.push(event)});
  try{
    await send({method:"initialize"}).done;
    await send({method:"initialize"}).done;
  }finally{await h.close();}
  const sessions=events.filter(event=>event.kind==="mcp_session");
- // The superseded session closes when it is replaced, the replacement when the listener shuts down.
- assert.deepEqual(sessions.map(event=>event.reason),["initialized","superseded","closed","closed"]);
+ // At the bound the idle session is closed to make room for the new one, which closes in turn.
+ assert.deepEqual(sessions.map(event=>event.reason),["initialized","evicted","closed","closed"]);
  for(const event of sessions){
    assert.deepEqual(Object.keys(event).filter(key=>key!=="ms").sort(),["kind","reason"]);
    if("ms" in event)assert.ok(Number.isSafeInteger(event.ms)&&event.ms>=0);

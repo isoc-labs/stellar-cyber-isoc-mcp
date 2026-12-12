@@ -21,7 +21,7 @@ import {prepareRestore,restoreLocalStorage} from "./session_restore.mjs";
 
 export async function openBrowserBinding({origin,pin,connectAddress,nativeCertificateException,resolveDestination,account,generic=false,registeredSite=false,publicContext=false,registeredOrigin=()=>null,allowRequest,attachHuman,attachReauthentication,onClosed=()=>{},
   signal=null,loginTtlMs,sessionTtlMs,idleTtlMs=null,captureAllowed=()=>false,headless=true,onDiagnostic=null,native=null,
-  restoreState,onRestoreResult,beforeIdleClose,timezoneId="Asia/Seoul",locale,loginRetryDelays=[1000,2500,5000]}){
+  restoreState,onRestoreResult,beforeIdleClose,preserveOnDispose,timezoneId="Asia/Seoul",locale,loginRetryDelays=[1000,2500,5000]}){
  const target=publicContext?{origin:null}:settings(origin,pin);
  if((publicContext?(!generic||restoreState!==undefined||beforeIdleClose!==undefined||registeredSite):(!target.pin||typeof attachHuman!=="function"))||typeof allowRequest!=="function"||typeof headless!=="boolean"||
     typeof onClosed!=="function"||
@@ -231,7 +231,7 @@ export async function openBrowserBinding({origin,pin,connectAddress,nativeCertif
      await installPublicAdmission(page);
    }
    binding=bindPlaywrightSession({page,browserSettings,publicContext,registeredOrigin,
-     publicNavigation:candidate=>{const result=publicNavigation.get(candidate);publicNavigation.delete(candidate);return result;},origin:target.origin,account,generic,registeredSite,loginTtlMs,sessionTtlMs,idleTtlMs,siteMatcher,beforeIdleClose,restoredExpiresAt:restoreState?.nativeExpiresAt,restoredUpstreamExpiresAt:restoreState?.upstreamExpiresAt,
+     publicNavigation:candidate=>{const result=publicNavigation.get(candidate);publicNavigation.delete(candidate);return result;},origin:target.origin,account,generic,registeredSite,loginTtlMs,sessionTtlMs,idleTtlMs,siteMatcher,beforeIdleClose,preserveOnDispose,restoredExpiresAt:restoreState?.nativeExpiresAt,restoredUpstreamExpiresAt:restoreState?.upstreamExpiresAt,
      captureAllowed:universal?()=>true:captureAllowed,createSessionAuth,
      createAdapter,onClosed,beforeLogout:()=>{mode="CLEANUP";},
      spool,downloadResponses,context,tabs,effectGate:gate,requestFailures:()=>recentFailures.splice(0),

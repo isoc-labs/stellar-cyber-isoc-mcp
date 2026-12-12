@@ -33,7 +33,7 @@ const validResume=value=>typeof value==="string"&&/^[A-Za-z0-9_-]{43}$/u.test(va
 const returnQuery=resume=>validResume(resume)?"?resume="+resume:"";
 const returnField=resume=>validResume(resume)?'<input type="hidden" name="resume" value="'+resume+'">':"";
 // A sign-in may return to exactly one place besides the console: the direct sign-in link of a site or a pending request.
-const validNext=value=>typeof value==="string"&&/^\/native-login\/site-add\?(?:site_id|request)=[0-9a-f-]{36}$/u.test(value);
+const validNext=value=>typeof value==="string"&&/^\/native-login\/site-add\?(?:site_id=[0-9a-f-]{36}(?:&workspace=[0-9a-f-]{36})?|request=[0-9a-f-]{36})$/u.test(value);
 const validBody=(body,fields,allowNext=false)=>body&&fields.every(field=>typeof body[field]==="string"&&Object.hasOwn(body,field))&&
  Object.keys(body).length===fields.length+(Object.hasOwn(body,"resume")&&validResume(body.resume)?1:0)+
   (allowNext&&Object.hasOwn(body,"next")&&validNext(body.next)?1:0);

@@ -12,17 +12,66 @@ function canonicalHttpsOrigin(value){
  try{const u=new URL(value);return u.protocol==="https:"&&u.origin===value&&!u.username&&!u.password;}
  catch{return false;}
 }
-export async function openBrowserHttp({authorize,createBinding,createProductMcpServer,maxSessions=4,allowedOrigins=[],resourceMetadataUrl=null,authRouter=null,port=0,onReject=null,allocationTimeoutMs=10000,cleanupTimeoutMs=5000,browserOperationTimeoutMs=120000}={}){
+export async function openBrowserHttp({authorize,createBinding,createProductMcpServer,maxSessions=4,maxSessionsPerOwner=8,allowedOrigins=[],resourceMetadataUrl=null,authRouter=null,port=0,onReject=null,allocationTimeoutMs=10000,cleanupTimeoutMs=5000,browserOperationTimeoutMs=120000}={}){
  if(resourceMetadataUrl!==null){const u=new URL(resourceMetadataUrl);if(u.protocol!=="https:"||u.username||u.password||u.hash||u.search||u.href!==resourceMetadataUrl)throw Error("Invalid trusted resource metadata URL");}
  if(![allocationTimeoutMs,cleanupTimeoutMs].every(n=>Number.isSafeInteger(n)&&n>=1&&n<=120000)||!Number.isSafeInteger(port)||port<0||port>65535||(authRouter!==null&&typeof authRouter!=="function"))throw Error("Invalid trusted listener configuration");
  if(!Number.isSafeInteger(browserOperationTimeoutMs)||browserOperationTimeoutMs<1||browserOperationTimeoutMs>600000)throw Error("Invalid trusted browser operation deadline");
  if(typeof authorize!=="function"||typeof createBinding!=="function"||
  !Number.isSafeInteger(maxSessions)||maxSessions<1||maxSessions>20||
+ !Number.isSafeInteger(maxSessionsPerOwner)||maxSessionsPerOwner<1||maxSessionsPerOwner>20||
  !Array.isArray(allowedOrigins)||allowedOrigins.some(x=>typeof x!=="string"||!canonicalHttpsOrigin(x)))throw Error("Trusted HTTP configuration required");
  const origins=new Set(allowedOrigins);
  const entries=new Map(),owners=new Set(),pending=new Set(),sockets=new Set(),disposing=new Set(),allocations=new Map();
  // Failed/missing cleanup must never make room for a second native binding.
  const quarantined=new Set();
+ // Sessions of one connection share its native binding; the binding ends only with the connection's last session.
+ const groups=new Map();
+ function release(owner,group){
+   if(group.sessions.size>0||(group.joining>0&&!group.closed&&!closing))return Promise.resolve(true);
+   if(!group.ending){
+     group.closed=true;
+     const ending=Promise.resolve().then(()=>disposeBinding(owner,group.binding)).finally(()=>{
+       if(groups.get(owner)===group)groups.delete(owner);
+       owners.delete(owner);disposing.delete(ending);
+     });
+     group.ending=ending;disposing.add(ending);
+   }
+   return group.ending;
+ }
+ async function openSession(owner,binding,parsed,started,confirm,orphan,expected=null){
+   const createServer=typeof binding.browserControlAvailable==="function"?createBrowserMcpServer:createProductMcpServer;
+   const client=clientLabel(parsed?.params?.clientInfo);
+       const {server,gateway}=await createServer(binding.proof,{name:"isoc-private-http-poc",logoutCurrent:binding.logoutCurrent,logoutBrowser:binding.logoutBrowser,oauthScope:authRouter?"mcp:tools":null,onInvalidated:binding.onInvalidated,readTimeoutMs:binding.readTimeoutMs,browserOperationTimeoutMs,onAudit:event=>{try{binding.onAudit?.(event);}finally{callDiagnostic(client,event);}},onToolsListed:info=>diagnostic({kind:"mcp_tools",...(client===undefined?{}:{client}),...info}),initiallyAuthenticated:binding.initiallyAuthenticated,executionBackend:binding.executionBackend??null,readArtifact:binding.readArtifact??null,browserUi:binding.browserUi??null,browserControlAvailable:binding.browserControlAvailable,navigationRecoverable:binding.navigationRecoverable,executeNativeOperation:binding.executeNativeOperation??null,...(binding.workspace?{workspace:binding.workspace,primarySite:binding.primarySite,closeWorkspaceSite:binding.closeWorkspaceSite}:{})});
+   let fresh;
+   const transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),enableJsonResponse:true,
+     onsessioninitialized:async id=>{
+       if(!await confirm())throw Error("Authorization no longer valid");
+       let group=groups.get(owner);
+       if(group?group.binding!==binding||group.closed||group!==(expected??group):expected!==null)throw Error("Connection binding changed");
+       if(!group){group={binding,sessions:new Set(),joining:0,reserved:0,closed:false,ending:null};groups.set(owner,group);}
+       fresh.group=group;group.sessions.add(fresh);
+       entries.set(id,fresh);owners.add(owner);
+       diagnostic({kind:"mcp_session",reason:"initialized",ms:Math.round(performance.now()-started),...(group.sessions.size>1?{concurrent:group.sessions.size}:{})});
+     }});
+   let disposePromise;
+   fresh={owner,server,gateway,transport,workspace:binding.workspace,staging:typeof binding.browserUi?.file_put==="function",
+     responses:new Set(),inflight:new Set(),lastUsed:performance.now(),group:null,dispose:()=>{
+     if(!disposePromise){
+       diagnostic({kind:"mcp_session",reason:"closed"});
+       gateway.close();
+       if(transport.sessionId&&entries.get(transport.sessionId)===fresh)entries.delete(transport.sessionId);
+       if(fresh.group){fresh.group.sessions.delete(fresh);disposePromise=release(owner,fresh.group);}
+       else disposePromise=Promise.resolve().then(orphan);
+     }
+     return disposePromise;
+   }};
+   server.onclose=()=>{void fresh.dispose().catch(()=>{});};
+   await server.connect(transport);
+   // A transport that ends on its own (DELETE, stream end) releases the session whatever server class wraps it.
+   const ended=transport.onclose;
+   transport.onclose=()=>{try{ended?.();}finally{void fresh.dispose().catch(()=>{});}};
+   return fresh;
+ }
  async function disposeBinding(owner,binding){
    try{if(typeof binding?.dispose!=="function")throw Error("Disposal unavailable");await binding.dispose();return true;}
    catch{quarantined.add(owner);return false;}
@@ -104,6 +153,13 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
      const sid=req.headers["mcp-session-id"];
      let entry=sid?entries.get(sid):undefined;
      if(sid!==undefined&&(!identity(sid)||!entry||entry.owner!==owner))return reject(res,404,"session_not_found",SESSION_GONE);
+     if(entry){
+       // Busy from the first byte: an idle-session eviction must never pick a session whose request is still being read
+       // or authorized, nor one holding an open stream.
+       const held=entry;held.pending=(held.pending??0)+1;held.lastUsed=performance.now();
+       let freed=false;const free=()=>{res.off("finish",free);res.off("close",free);if(!freed){freed=true;held.pending--;}};
+       res.once("finish",free);res.once("close",free);
+     }
      let parsed;
      phase="body";
      try{parsed=await body(req,entry?.staging===true||entry?.workspace?.qualified()===true);}catch(e){return reject(res,e.message==="SIZE"?413:e.message==="CONTENT"?415:400);}
@@ -113,6 +169,7 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
        phase="authorize";
        try{if(await authorize(auth.slice(7))!==owner)return reject(res,401);}catch{return reject(res,401);}
        if(closing||entries.get(sid)!==entry)return reject(res,404,"session_not_found",SESSION_GONE);
+       entry.lastUsed=performance.now();
        if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
        if(req.method==="POST"){
          let finish;
@@ -130,23 +187,77 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
        const rpc=typeof parsed?.method==="string"&&known.includes(parsed.method)?parsed.method.replace(/[^a-z]+/gu,"_"):"other";
        return reject(res,400,"session_required_"+(["POST","GET","DELETE"].includes(req.method)?req.method.toLowerCase():"other")+(req.method==="POST"?"_"+rpc:""),SESSION_REQUIRED);
      }
-     // A client that reconnects (a new conversation or tab) without ending its old MCP session is the same
-     // authenticated connection: the new session supersedes the old one rather than locking it out. The
-     // native binding is owned by the OAuth connection, so only the old MCP session is closed here.
-     if(owners.has(owner)&&!pending.has(owner)&&!quarantined.has(owner)){
-       const previous=[...entries.values()].find(candidate=>candidate.owner===owner);
-       if(previous){
-         diagnostic({kind:"mcp_session",reason:"superseded",ms:Math.round(performance.now()-started)});
-         // A tool call still running on the old session can never be delivered once its transport closes:
-         // answer it with the fixed stale-session guidance instead of leaving the client's request hanging.
-         const stranded=[...previous.inflight];
-         await previous.server.close().catch(()=>{});
-         await previous.dispose().catch(()=>{});
-         for(const stale of stranded)if(!stale.headersSent&&!stale.writableEnded&&!stale.destroyed)reject(stale,404,"session_superseded",SESSION_GONE);
+     // One OAuth connection may hold several MCP sessions at once: clients such as ChatGPT open a few in parallel
+     // (a new conversation, a tab, a retry). They share the connection's one native binding, so a new session never
+     // closes another that is still in use. A request that arrives while the connection's first session is still
+     // being allocated waits for it and then joins it, instead of being refused.
+     // Each wait is followed by a fresh decision, so requests released together by one allocation or one ending
+     // binding join the connection's next session instead of being refused. The loop is bounded.
+     let waitedFlight=false,waitedEnding=false;
+     for(let round=0;round<3;round++){
+       if(!waitedFlight&&pending.has(owner)&&!groups.has(owner)&&!quarantined.has(owner)){
+         waitedFlight=true;
+         const flight=allocations.get(owner);
+         if(flight){let timer;await Promise.race([flight.done,new Promise(resolve=>{timer=setTimeout(resolve,allocationTimeoutMs);})]);clearTimeout(timer);}
          if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
          if(closing)return reject(res,503);
-         try{if(await authorize(auth.slice(7))!==owner)return reject(res,401);}catch{return reject(res,401);}
+         continue;
        }
+       const group=groups.get(owner);
+       if(group&&group.closed&&group.ending){
+         if(waitedEnding)break;
+         waitedEnding=true;
+         await waitCleanup([group.ending]);
+         if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
+         if(closing)return reject(res,503);
+         continue;
+       }
+       if(group&&!quarantined.has(owner)){
+         group.joining++;
+         let joined=null,reserved=false;
+         try{
+           // Past the per-connection bound, make room by closing the least recently used idle session. Only when every
+           // session is busy is the oldest superseded, and its running calls get the fixed stale-session guidance.
+           // Joins already past this point hold a reserved place, so parallel joins cannot exceed the bound.
+           const busy=s=>s.inflight.size>0||(s.pending??0)>0;
+           const live=()=>[...group.sessions].filter(s=>!s.evicting);
+           while(live().length>0&&live().length+group.reserved>=maxSessionsPerOwner){
+             const victim=live().sort((a,b)=>busy(a)-busy(b)||a.lastUsed-b.lastUsed)[0];
+             victim.evicting=true;
+             diagnostic({kind:"mcp_session",reason:busy(victim)?"superseded":"evicted",ms:Math.round(performance.now()-started)});
+             const stranded=[...victim.inflight];
+             await victim.server.close().catch(()=>{});
+             await victim.dispose().catch(()=>{});
+             for(const stale of stranded)if(!stale.headersSent&&!stale.writableEnded&&!stale.destroyed)reject(stale,404,"session_superseded",SESSION_GONE);
+           }
+           // Every remaining place is held by joins still in progress: refuse rather than exceed the bound.
+           if(live().length+group.reserved>=maxSessionsPerOwner)return reject(res,429,"session_limit");
+           group.reserved++;reserved=true;
+           if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
+           if(closing)return reject(res,503);
+           phase="authorize";
+           try{if(await authorize(auth.slice(7))!==owner)return reject(res,401);}catch{return reject(res,401);}
+           if(closing)return reject(res,503);
+           if(group.closed)return reject(res,401);
+           phase="allocation";
+           joined=await openSession(owner,group.binding,parsed,started,async()=>{
+             try{return !closing&&!group.closed&&await authorize(auth.slice(7))===owner;}catch{return false;}
+           },()=>{},group);
+           if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
+           phase="rpc";
+           await joined.transport.handleRequest(req,res,parsed);
+           return;
+         }finally{
+           group.joining--;
+           if(reserved)group.reserved--;
+           try{
+             if(joined&&entries.get(joined.transport.sessionId)!==joined){await joined.server.close().catch(()=>{});await joined.dispose().catch(()=>{});}
+           }finally{
+             if(group.sessions.size===0)await release(owner,group).catch(()=>{});
+           }
+         }
+       }
+       break;
      }
      if(clientGone||res.destroyed)return reject(res,408,"client_disconnected");
      if(closing)return reject(res,503);
@@ -187,34 +298,10 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
        if(!await reauthorize())return cancelled()?rejectCancelled():reject(res,401);
        if(cancelled())return rejectCancelled();
        if(typeof binding.dispose!=="function")throw Error("Trusted disposal required");
-       const createServer=typeof binding.browserControlAvailable==="function"?createBrowserMcpServer:createProductMcpServer;
-       const client=clientLabel(parsed?.params?.clientInfo);
-       const {server,gateway}=await createServer(binding.proof,{name:"isoc-private-http-poc",logoutCurrent:binding.logoutCurrent,logoutBrowser:binding.logoutBrowser,oauthScope:authRouter?"mcp:tools":null,onInvalidated:binding.onInvalidated,readTimeoutMs:binding.readTimeoutMs,browserOperationTimeoutMs,onAudit:event=>{try{binding.onAudit?.(event);}finally{callDiagnostic(client,event);}},onToolsListed:info=>diagnostic({kind:"mcp_tools",...(client===undefined?{}:{client}),...info}),initiallyAuthenticated:binding.initiallyAuthenticated,executionBackend:binding.executionBackend??null,readArtifact:binding.readArtifact??null,browserUi:binding.browserUi??null,browserControlAvailable:binding.browserControlAvailable,navigationRecoverable:binding.navigationRecoverable,executeNativeOperation:binding.executeNativeOperation??null,...(binding.workspace?{workspace:binding.workspace,primarySite:binding.primarySite,closeWorkspaceSite:binding.closeWorkspaceSite}:{})});
-       const transport=new StreamableHTTPServerTransport({sessionIdGenerator:()=>randomUUID(),enableJsonResponse:true,
-         onsessioninitialized:async id=>{
-           if(!await reauthorize()||cancelled())throw Error("Authorization no longer valid");
-           entries.set(id,fresh);owners.add(owner);
-           diagnostic({kind:"mcp_session",reason:"initialized",ms:Math.round(performance.now()-started)});
-         }});
-       let disposePromise;
-       fresh={owner,server,gateway,transport,workspace:binding.workspace,staging:typeof binding.browserUi?.file_put==="function",
-         responses:new Set(),inflight:new Set(),dispose:()=>{
-         if(!disposePromise){
-           diagnostic({kind:"mcp_session",reason:"closed"});
-           gateway.close();
-           if(transport.sessionId)entries.delete(transport.sessionId);
-           disposePromise=Promise.resolve().then(()=>disposeBinding(owner,binding)).finally(()=>{
-             owners.delete(owner);disposing.delete(disposePromise);
-           });
-           disposing.add(disposePromise);
-         }
-         return disposePromise;
-       }};
-       server.onclose=()=>{void fresh.dispose().catch(()=>{});};
-       await server.connect(transport);
+       fresh=await openSession(owner,binding,parsed,started,async()=>await reauthorize()&&!cancelled(),()=>disposeBinding(owner,binding));
        if(cancelled())return rejectCancelled();
        phase="rpc";
-       await transport.handleRequest(req,res,parsed);
+       await fresh.transport.handleRequest(req,res,parsed);
      }finally{
        clearTimeout(deadline);onClientGone=null;
        try{
@@ -250,13 +337,15 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
  }
  return Object.freeze({url:bound.href,cleanupStatus,revokeOwner:async(owner,{drainResponses=false}={})=>{
    const flight=allocations.get(owner);flight?.cancel("revoked");
-   const targets=[...entries.values()].filter(e=>e.owner===owner);
+   // Invalidate synchronously, before waiting on any response, adapter or transport, so no session joins meanwhile.
+   // The reservation remains held by dispose() until actual cleanup settles.
+   const group=groups.get(owner);if(group)group.closed=true;
    // A terminal tool can finish sending its result after its credentials have
    // already been invalidated. Other revocations close the transport immediately.
-   if(drainResponses)await waitCleanup(targets.flatMap(entry=>[...entry.responses]));
-   // Invalidate synchronously, before waiting on any adapter or transport.
-   // The reservation remains held by dispose() until actual cleanup settles.
+   if(drainResponses)await waitCleanup([...entries.values()].filter(e=>e.owner===owner).flatMap(entry=>[...entry.responses]));
+   const targets=[...entries.values()].filter(e=>e.owner===owner);
    const tasks=targets.flatMap(e=>[e.dispose(),Promise.resolve().then(()=>e.server.close())]);
+   if(group)tasks.push(release(owner,group));
    if(flight)tasks.push(flight.done);
    await waitCleanup(tasks);
  },close:()=>{
@@ -264,6 +353,7 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
      const flights=[...allocations.values()];for(const f of flights)f.cancel("shutdown");
      const all=[...entries.values()];
      const tasks=all.flatMap(e=>[e.dispose(),Promise.resolve().then(()=>e.server.close())]);
+     for(const [owner,group] of groups){group.closed=true;tasks.push(release(owner,group));}
      const cleanup=waitCleanup([...new Set([...tasks,...disposing,...flights.map(f=>f.done)])]);
      for(const s of sockets)s.destroy();
      await new Promise(resolve=>listener.close(resolve));listenerClosed=true;

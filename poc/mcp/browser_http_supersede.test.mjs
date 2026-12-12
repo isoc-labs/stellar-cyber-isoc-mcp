@@ -1,5 +1,6 @@
-// D8: a same-identity initialize supersedes the old MCP session. A tools/call that is still running
-// on the old session must be answered (never left hanging) and must not leak its late result.
+// D8: at the per-connection session bound, a same-identity initialize supersedes the old MCP session when
+// every session is busy. A tools/call still running on the old session must be answered (never left hanging)
+// and must not leak its late result. The connection's native binding is kept for the new session (C20).
 // Real SDK Streamable HTTP transport, synthetic loopback fixture only.
 import {test} from "node:test";
 import assert from "node:assert/strict";
@@ -9,7 +10,7 @@ import {openBrowserHttp} from "./browser_http.mjs";
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const INIT={jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"d8",version:"1"}}};
 
-async function harness(){
+async function harness(options={}){
  let release,entered,disposed=0,bindings=0;
  const gate=new Promise(resolve=>{release=resolve;});
  const inTool=new Promise(resolve=>{entered=resolve;});
@@ -23,7 +24,8 @@ async function harness(){
    server.registerTool("slow",{description:"d",inputSchema:{}},async()=>{entered();await gate;return {content:[{type:"text",text:"LATE-RESULT"}]};});
    server.registerTool("fast",{description:"d",inputSchema:{}},async()=>({content:[{type:"text",text:"fast"}]}));
    return {server,gateway:{close(){}}};
-  }
+  },
+  ...options
  });
  const post=(body,sid)=>fetch(h.url,{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream",
   authorization:"Bearer fixture",...(sid?{"mcp-session-id":sid}:{})},body:JSON.stringify(body)});
@@ -35,8 +37,8 @@ async function harness(){
  return {h,post,open,inTool,release,events,counts:()=>({bindings,disposed})};
 }
 
-test("D8 a tools/call in flight when the same identity re-initializes is answered, not left hanging",{timeout:20000},async()=>{
- const {h,post,open,inTool,release,events,counts}=await harness();
+test("D8 a tools/call in flight when the same identity re-initializes at its bound is answered, not left hanging",{timeout:20000},async()=>{
+ const {h,post,open,inTool,release,events,counts}=await harness({maxSessionsPerOwner:1});
  try{
   const first=await open();
   const slow=post({jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"slow",arguments:{}}},first)
@@ -48,7 +50,7 @@ test("D8 a tools/call in flight when the same identity re-initializes is answere
   const next=second.headers.get("mcp-session-id");
   await second.text();
   assert.notEqual(next,first);
-  assert.deepEqual(counts(),{bindings:2,disposed:1});
+  assert.deepEqual(counts(),{bindings:1,disposed:0});
 
   // The superseded request is answered promptly with fixed guidance while its tool is still running.
   const answered=await Promise.race([slow,sleep(2000).then(()=>({hung:true}))]);
@@ -69,8 +71,8 @@ test("D8 a tools/call in flight when the same identity re-initializes is answere
  }finally{release();await h.close();}
 });
 
-test("per-call cost: initialize and supersede report the server time they took, so a client's own cost can be told apart",{timeout:20000},async t=>{
- const {h,open,events}=await harness();
+test("per-call cost: initialize and making room report the server time they took, so a client's own cost can be told apart",{timeout:20000},async t=>{
+ const {h,open,events}=await harness({maxSessionsPerOwner:1});
  try{
   const samples=[];
   for(let i=0;i<12;i++){
@@ -81,7 +83,7 @@ test("per-call cost: initialize and supersede report the server time they took, 
    assert.ok(Number.isSafeInteger(initialized?.ms)&&initialized.ms>=0,"every initialized session carries its server time");
    assert.ok(initialized.ms<=Math.ceil(performance.now()-started),"and it is not longer than the whole exchange");
    if(i>0){
-    const superseded=session.find(event=>event.reason==="superseded");
+    const superseded=session.find(event=>event.reason==="superseded"||event.reason==="evicted");
     assert.ok(Number.isSafeInteger(superseded?.ms)&&superseded.ms>=0&&superseded.ms<=initialized.ms,"a supersede is a step inside the initialize that caused it");
    }
    samples.push(initialized.ms);

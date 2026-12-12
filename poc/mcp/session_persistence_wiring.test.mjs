@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {createHash} from "node:crypto";
+import {createHash,randomUUID} from "node:crypto";
 import {mkdtemp,readdir,rm,stat,copyFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
@@ -55,12 +55,12 @@ function fake(initialPhase="human"){
    captures:()=>captures, phase:next=>{phase=next;}, rotate:next=>{value=next;}, rotateStorage:next=>{stored=next;}
  };
 }
-async function begin(f,workspace,record,handle){
+async function begin(f,workspace,record,handle,connection=options.owner){
  const activated=await workspace.registered.activate(record.site_id);
  assert.ok(activated.login_url);
  const profile=await f.registry.prepare(record);
  let wiring;
- const begun=workspace.beginSite({connection:options.owner,member,request:new URL(activated.login_url).searchParams.get("request"),profile,
+ const begun=workspace.beginSite({connection,member,request:new URL(activated.login_url).searchParams.get("request"),profile,
    prepare:async value=>{wiring=value;return handle;}});
  assert.ok(begun);
  await begun.binding;
@@ -741,53 +741,110 @@ test("logout submitted while activation loads state removes the restored session
  assert.equal(f.diagnostics.filter(event=>event.outcome==="LOGIN_REQUIRED").at(-1).reason,"LOGOUT");
 });
 
-test("same-member connection handoff closes the old browser before restoring the saved sign-in",async t=>{
+test("C19 same-member connections restore the same sign-in into independent pages",async t=>{
  const f=await setup(t);
  await f.seed(f.first);
- const siteOwners=new Map();
+ const siteOwners=new Map(),siteCapacity={limit:2,usage:0};
  let live=0,peak=0,restores=0;
  const prepareRegistered=async({restoreState,onRestoreResult})=>{
-   assert.equal(restoreState.cookies[0].value,secret);
+   assert.equal(restoreState.cookies[0].value,restores<2?secret:"second-save");
    const binding=fake("ai");
    restores++;
    peak=Math.max(peak,++live);
    await onRestoreResult({outcome:"RESTORED"});
    return {...binding,dispose:async()=>{await binding.dispose();live--;}};
  };
- const a=f.build({siteOwners,prepareRegistered});
- const b=f.build({owner:"second-connection",siteOwners,prepareRegistered});
- const bob=f.build({owner:"bob-connection",member:"bob",siteOwners,prepareRegistered});
+ const a=f.build({siteOwners,siteCapacity,prepareRegistered});
+ const b=f.build({owner:"second-connection",siteOwners,siteCapacity,prepareRegistered});
+ const bob=f.build({owner:"bob-connection",member:"bob",siteOwners,siteCapacity,prepareRegistered});
  try{
    assert.equal((await a.registered.activate(f.first.site_id)).auth_state,"ready");
    assert.equal((await bob.registered.activate(f.first.site_id)).status,"SITE_UNAVAILABLE");
    assert.equal((await b.registered.activate(f.first.site_id)).auth_state,"ready");
-   assert.equal(a.resolve(f.first.site_id,undefined,false),null);
+   const id=f.first.site_id;
+   const left=a.resolve(id,undefined,true),right=b.resolve(id,undefined,true);
+   assert.ok(left&&right);
+   assert.notEqual(left.page,right.page);
+   assert.equal(a.resolve(id,right.page,true),null);
+   assert.equal(b.resolve(id,left.page,true),null);
+   assert.equal(bob.resolve(id,left.page,true),null);
+   assert.equal(bob.authStatus(id),null);
+   assert.equal(bob.registered.close(id,"closed_logout"),true);
    assert.equal(restores,2);
-   assert.equal(peak,1);
+   assert.equal(peak,2);
+   assert.equal(a.authStatus(id).state,"ready");
+   assert.equal(b.authStatus(id).state,"ready");
+   const aBinding=await left.site.binding,bBinding=await right.site.binding;
+   aBinding.rotate("first-save");
+   bBinding.rotate("second-save");
+   await a.markReady(left.site);
+   await b.markReady(right.site);
+   assert.equal((await f.store.load(key(f.first))).state.cookies[0].value,"second-save");
+   assert.deepEqual(f.diagnostics.filter(event=>event.kind==="concurrent_site_sessions"),
+     [{kind:"concurrent_site_sessions",site_id:id,count:2}]);
+   // B is newer, but A's operation makes B the only eligible victim.
+   let release;
+   const running=a.track(left,()=>new Promise(resolve=>{release=resolve;}));
+   await Promise.resolve();
+   try{
+     assert.equal((await bob.registered.activate(f.other.site_id)).auth_state,"login_required");
+     assert.equal(a.live(left),true);
+     assert.equal(b.authStatus(id).state,"closed_idle");
+   }finally{release({});await running;}
+   await bob.registered.close(f.other.site_id);
+   assert.equal((await b.registered.activate(id)).auth_state,"ready");
+   assert.equal(await a.registered.close(id,"closed_logout"),true);
+   assert.equal(a.authStatus(id).state,"closed_logout");
+   assert.equal(b.authStatus(id).state,"closed_logout");
+   assert.deepEqual(await f.files(),[]);
  }finally{await Promise.all([a.close(),b.close(),bob.close()]);}
 });
 
-test("same-member handoff can carry a transient sign-in when state files are disabled",async t=>{
+test("C19 pending human login returns SITE_BUSY without a second prompt; expiry and redo affect only the caller",async t=>{
  const f=await setup(t);
- const siteOwners=new Map();
- const a=f.build({siteOwners,sessionPersistence:null});
- const binding=fake();
- let disposed=false;
- const b=f.build({owner:"second-connection",siteOwners,sessionPersistence:null,prepareRegistered:async({restoreState,onRestoreResult})=>{
-   assert.equal(disposed,true);
+ const siteOwners=new Map(),siteCapacity={limit:1,usage:0},id=f.first.site_id;
+ const a=f.build({siteOwners,siteCapacity});
+ let restores=0;
+ const b=f.build({owner:"second-connection",siteOwners,siteCapacity,prepareRegistered:async({restoreState,onRestoreResult})=>{
    assert.equal(restoreState.cookies[0].value,secret);
+   restores++;
    await onRestoreResult({outcome:"RESTORED"});
    return fake("ai");
  }});
- try{
-   const started=await begin(f,a,f.first,{...binding,dispose:async()=>{await binding.dispose();disposed=true;}});
-   assert.equal(await started.handBack(),true);
-   assert.equal((await b.registered.activate(f.first.site_id)).auth_state,"ready");
-   assert.deepEqual(await f.files(),[]);
- }finally{await Promise.all([a.close(),b.close()]);}
+ t.after(()=>Promise.all([a.close(),b.close()]));
+ const handle=fake();
+ let handBack;
+ handle.reauthenticate=async callback=>{
+   handBack=callback;
+   return new URL("/native-login/"+randomUUID()+"/",resource).href;
+ };
+ const login=await begin(f,a,f.first,handle);
+ assert.deepEqual(await b.registered.activate(id),{status:"SITE_BUSY",site_id:id,reason:"LOGIN_IN_PROGRESS"});
+ assert.equal(b.authStatus(id),null);
+ assert.equal(restores,0);
+ assert.equal(await login.handBack(),true);
+ assert.equal((await b.registered.activate(id)).status,"LIMIT_EXCEEDED");
+ assert.equal(a.authStatus(id).state,"ready");
+ siteCapacity.limit=2;
+ assert.equal((await b.registered.activate(id)).auth_state,"ready");
+ const peer=b.resolve(id,undefined,true);
+ for(const reason of ["expired","redo"]){
+   assert.ok((await a.registered.activate(id,reason)).login_url);
+   assert.equal(b.live(peer),true);
+   assert.equal(await f.store.exists(key(f.first)),false);
+   assert.equal(await handBack(async()=>true),true);
+   assert.equal(await f.store.exists(key(f.first)),true);
+ }
+ assert.equal(a.suspend(),true);
+ assert.equal(await a.adopt({owner:"replacement",member,matches:()=>true}),true);
+ assert.equal(a.authStatus(id).state,"ready");
+ assert.equal(b.live(peer),true);
+ assert.equal((await a.registered.change(id,null,{close:a.registered.close})).status,"OK");
+ assert.equal(a.authStatus(id).state,"closed_revoked");
+ assert.equal(b.authStatus(id).state,"closed_revoked");
 });
 
-test("member and service LRU limits span workspaces and restore only the same member's state",async t=>{
+test("connection and service LRU limits span workspaces and restore only the same member's state",async t=>{
  const f=await setup(t);
  const siteOwners=new Map(),siteCapacity={limit:3,usage:0};
  const third=(await f.registry.add(member,[{origin,kind:"dp",account:"c"}])).sites[0];
@@ -800,31 +857,39 @@ test("member and service LRU limits span workspaces and restore only the same me
    await onRestoreResult({outcome:"RESTORED"});
    return fake("ai");
  }});
- const aPeer=f.build(shared);
+ const aPeer=f.build({...shared,owner:"second-connection"});
  const b=f.build({...shared,owner:"bob-connection",member:"bob",prepareRegistered:()=>assert.fail("foreign sign-in restored")});
  t.after(async()=>{await Promise.all([a.close(),aPeer.close(),b.close()]);});
  assert.equal(await (await begin(f,a,f.first,fake())).handBack(),true);
- assert.equal(await (await begin(f,aPeer,f.second,fake())).handBack(),true);
- // First is newer across connections, so second is the member's LRU.
- await a.track(a.resolve(f.first.site_id,undefined,false),async()=>({}));
- assert.equal(await (await begin(f,aPeer,third,fake())).handBack(),true);
+ assert.equal(await (await begin(f,aPeer,f.second,fake(),"second-connection")).handBack(),true);
+ // A peer's claim does not count toward this connection's cap.
+ assert.equal(await (await begin(f,aPeer,third,fake(),"second-connection")).handBack(),true);
+ assert.equal(aPeer.authStatus(f.second.site_id).state,"ready");
+ assert.equal(a.authStatus(f.first.site_id).state,"ready");
+ let release;
+ const inFlight=a.track(a.resolve(f.first.site_id,undefined,false),()=>new Promise(resolve=>{release=resolve;}));
+ await Promise.resolve();
+ // The service limit evicts the oldest eligible peer and leaves the operation alone.
+ assert.equal((await b.registered.activate(f.other.site_id)).auth_state,"login_required");
  assert.equal(aPeer.authStatus(f.second.site_id).state,"closed_idle");
  assert.equal(a.authStatus(f.first.site_id).state,"ready");
- assert.equal((await b.registered.activate(f.other.site_id)).auth_state,"login_required");
- assert.equal(a.authStatus(f.first.site_id).state,"ready");
- // Bob's second site hits the service limit and evicts Alice's oldest open site.
+ release({});
+ await inFlight;
  assert.equal((await b.registered.activate(bobSecond.site_id)).auth_state,"login_required");
+ assert.equal(aPeer.authStatus(third.site_id).state,"closed_idle");
+ await b.registered.close(f.other.site_id,"closed_logout");
+ assert.equal((await a.registered.activate(third.site_id)).auth_state,"ready");
+ assert.equal((await a.registered.activate(f.second.site_id)).auth_state,"ready");
  assert.equal(a.authStatus(f.first.site_id).state,"closed_idle");
  assert.ok(await f.store.exists(key(f.first)));
  assert.equal(await f.store.load(key(f.first,"bob")),null);
- await b.registered.close(f.other.site_id,"closed_logout");
  assert.equal((await a.registered.activate(f.first.site_id)).auth_state,"ready");
- assert.equal(restores,1);
+ assert.equal(restores,3);
  assert.equal(await a.registered.close(f.first.site_id,"closed_logout"),true);
  assert.equal((await a.registered.activate(f.first.site_id)).auth_state,"login_required");
- assert.equal(restores,1);
+ assert.equal(restores,3);
  const evicted=f.diagnostics.filter(event=>event.outcome==="CLOSED_CAPACITY");
- assert.deepEqual(evicted.map(event=>[event.site_id,event.reason]),[[f.second.site_id,"EVICTED"],[f.first.site_id,"EVICTED"]]);
+ assert.deepEqual(evicted.map(event=>[event.site_id,event.reason]),[[f.second.site_id,"EVICTED"],[third.site_id,"EVICTED"],[f.first.site_id,"EVICTED"],[third.site_id,"EVICTED"]]);
 });
 
 test("passive upstream ends close the site, delete its snapshot and journal a fixed reason",async t=>{

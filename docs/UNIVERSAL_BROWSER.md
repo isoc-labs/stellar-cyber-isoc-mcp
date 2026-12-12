@@ -44,16 +44,20 @@ Browser captures and their `artifact_list` entries include `timezone_id` and `lo
 for the context that rendered them. Document tiles each carry both fields. Browser
 session status includes both fields when the context is available.
 
-## Saved site sign-ins
+## Registered browser sessions and saved sign-ins
+
+Each OAuth connection owns its registered browser sessions, pages, references and viewer control. Two connections signed in as the same member can open the same registered site and work independently. Reports and browser tools use the calling connection's pages. Assistant sign-in and control links select that workspace after member sign-in. A trusted grant replacement can adopt the retained workspace for the same member, OAuth client and redirect after profile checks.
+
+Connections share one encrypted saved sign-in per member and site. A new connection loads that record into its own browser. Saves replace the record atomically in write order. While another connection is opening or completing human sign-in, activation returns `SITE_BUSY` with `reason: LOGIN_IN_PROGRESS`. Retry after hand-back to load the saved state. When a second live session opens, the `concurrent_site_sessions` journal event carries the site ID and open-session count.
 
 | Event | Saved sign-in |
 |---|---|
-| Repeated calls, reconnect, or same-member connection replacement | Reuse the working browser when available. Restore saved state for the same member and site when a new browser is needed. |
+| Repeated calls, reconnect, or trusted grant replacement | Reuse the working browser when available. Restore saved state for the same member and site when a new browser is needed. |
 | `site_close`, explicitly configured browser idle timeout, or clean service shutdown | Retain the encrypted snapshot and save eligible AI-controlled browser state before closing. A service restart can reuse the snapshot. |
-| `site_login` with `force` | Ask the member to sign in. Verified hand-back replaces the saved state. |
-| `logout`, explicit member revocation, or site removal | Delete the saved state for the affected scope. |
-| LRU capacity eviction (three open sites per member and twenty per service by default) | Save eligible state encrypted before closing. Reopen with the saved session if the site still accepts it. If storage is disabled or the snapshot fails, keep the live site and return a capacity limit. |
-| Native or stored-state expiry, or rejection during restore | Delete the expired or rejected state and require human sign-in. |
+| `site_login` with `force` | Delete the saved state and ask the member to sign in. Verified hand-back replaces the saved state. Other connections keep their live pages until the site ends their sessions. |
+| `logout`, hard grant revoke, member revocation, or site origin change/removal | Close every holder in the affected member and site scope and delete its saved state. |
+| Configured LRU capacity eviction (per connection and across the service) | Save eligible state encrypted before closing. Reopen with the saved session if the site still accepts it. Each connection counts its own claims, and the service counts each claim separately. Eviction chooses the least recently used eligible idle session. In-flight operations block eviction. Opening the same site from a second connection cannot evict the first connection's session. If storage is disabled or a final snapshot fails, keep the live site and return a capacity limit. |
+| Native or stored-state expiry, or rejection during restore | Delete the expired or rejected state and require human sign-in for the affected connection. |
 
 Open site browsers have no fixed idle deadline by default. Reach closes a browser and deletes its snapshot when the earliest expiry of a new or changed site login cookie is reached (`UPSTREAM_EXPIRED`), or when the page reaches a sign-in form or receives HTTP 401 from the site (`UPSTREAM_SIGNED_OUT`). Reach observes these signals without sending probes, refreshes, or keep-alives. Saved state with a known expiry is retained until that time, capped at 48 hours from the save. The default age for unknown expiry is 24 hours.
 

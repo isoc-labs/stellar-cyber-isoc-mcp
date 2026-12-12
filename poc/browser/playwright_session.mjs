@@ -122,7 +122,7 @@ export async function readOriginalDownload(context,frame,{url,kind},timeout,auth
 }
 
 export function bindPlaywrightSession({page,origin,account,generic=false,registeredSite=false,publicContext=false,registeredOrigin=()=>null,publicNavigation=()=>null,revokeHuman,closeBrowser,loginTtlMs,sessionTtlMs,
-  beforeIdleClose,browserSettings,restoredExpiresAt,restoredUpstreamExpiresAt=null,captureAllowed=()=>false,beforeLogout=()=>{},onClosed=()=>{},idleTtlMs=null,onHumanAuthentication=()=>{},onControlVerified=()=>{},requestFailures=()=>[],effectGate=null,createSessionAuth,createAdapter=null,spool=null,downloadResponses=null,context=null,tabs=null,siteMatcher=generic?createSiteMatcher(origin):createExactOriginMatcher(origin)}){
+  beforeIdleClose,preserveOnDispose=()=>false,browserSettings,restoredExpiresAt,restoredUpstreamExpiresAt=null,captureAllowed=()=>false,beforeLogout=()=>{},onClosed=()=>{},idleTtlMs=null,onHumanAuthentication=()=>{},onControlVerified=()=>{},requestFailures=()=>[],effectGate=null,createSessionAuth,createAdapter=null,spool=null,downloadResponses=null,context=null,tabs=null,siteMatcher=generic?createSiteMatcher(origin):createExactOriginMatcher(origin)}){
   if(!publicContext)origin=settings(origin).origin;
   if(!page||!["url","evaluate","once","off"].every(key=>typeof page[key]==="function")||
      (generic?(account!==undefined||createSessionAuth!==undefined||createAdapter!==null):
@@ -136,7 +136,7 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
   let upstreamTimer,upstreamKeys=null;
   // While an AI call is in progress, a sign-in page or 401 it meets is answered in-band (AUTH_REQUIRED with a native
   // sign-in in the same view). Only what happens with no AI call running closes the view as signed out.
-  let aiCalls=0;
+  let aiCalls=0,idleDeferred=false;
   const observedPages=new Map(),approvedPages=new WeakSet();
   async function loginCookies(){
     const {hostname}=new URL(origin);
@@ -237,7 +237,7 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
     // A verified human sign-in can also be logged out when the member
     // cancels before hand-back. A late proof cannot publish a binding.
     try{
-      if(!preserve&&(fingerprint||humanFingerprint))await logoutOnce();
+      if(!preserve&&(fingerprint||humanFingerprint)&&!preserveOnDispose())await logoutOnce();
     }finally{
       await closeBrowser();
     }
@@ -257,6 +257,8 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
     clearTimeout(timer);
     if(ms===Infinity){timer=undefined;return;}
     const scheduled=setTimeout(async()=>{
+      // A session is not idle while a tool call is running: the inactivity limit restarts when the call ends.
+      if(reason==="idle"&&aiCalls>0&&phase==="AI"){idleDeferred=true;return;}
       if(reason==="idle"&&beforeIdleClose&&phase==="AI"){
         let saved=false;
         try{saved=await beforeIdleClose({captureState,storageUsage,sessionExpiresAt});}catch{}
@@ -281,7 +283,7 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
     aiCalls++;
     let result;
     try{result=await fn(...args);}finally{aiCalls--;}
-    if(result?.status==="OK"||result?.authenticated===true)touch();
+    if(result?.status==="OK"||result?.authenticated===true||idleDeferred&&aiCalls===0){idleDeferred=false;touch();}
     return result;
   };
   const auth=generic?null:createSessionAuth({page,origin,account,phase:()=>phase,binding:()=>fingerprint??humanFingerprint,beforeLogout});

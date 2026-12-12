@@ -135,6 +135,11 @@ export function diagnosticLogger(write){
        reason:sessionStateReasons.get(event.outcome)?.includes(event.reason)?event.reason:undefined}));
    return;
   }
+  if(event?.kind==="concurrent_site_sessions"){
+   if(/^[a-f0-9-]{36}$/u.test(event.site_id)&&Number.isSafeInteger(event.count)&&event.count>1)
+    write(JSON.stringify({event:event.kind,site_id:event.site_id,count:event.count}));
+   return;
+  }
   if(event?.kind==="session_state_shape"){
    // What a stored sign-in looks like when it is saved or loaded: a fixed phase and trigger and counts only. No cookie or storage name, value or domain is ever logged.
    if(["saved","loaded"].includes(event.phase)&&/^[a-f0-9-]{36}$/u.test(event.site_id)){

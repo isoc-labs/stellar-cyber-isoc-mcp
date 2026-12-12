@@ -50,7 +50,7 @@ test("a 2026-07-28 client can fall back to the 2025 handshake and existing clien
  }finally{await h.close();}
 });
 
-test("a client that reconnects without closing its old session supersedes it instead of being locked out",{timeout:20000},async()=>{
+test("a client that reconnects without closing its old session gets a second session on the same binding instead of being locked out",{timeout:20000},async()=>{
  let creates=0,disposes=0;
  const h=await openPrivateHttp({maxSessions:1,authorize:async token=>/^k[0-9a-z]*$/u.test(token)?"owner-"+token:null,
   createBinding:async()=>{creates++;return {proof:{status:async()=>({authenticated:false}),compareVisibleIdentifier:async()=>({authenticated:true,current_user_read:true})},
@@ -65,9 +65,9 @@ test("a client that reconnects without closing its old session supersedes it ins
   const second=await init("k0",2);assert.equal(second.status,200,"the same connection may start a new MCP session");
   const two=second.headers.get("mcp-session-id");await second.body.cancel();
   assert.notEqual(one,two);
-  const stale=await list("k0",one);assert.equal(stale.status,404,"the superseded session is gone");await stale.body.cancel();
+  const old=await list("k0",one);assert.equal(old.status,200,"the earlier session stays usable");await old.body.cancel();
   const fresh=await list("k0",two);assert.equal(fresh.status,200);await fresh.body.cancel();
-  assert.equal(creates,2);assert.equal(disposes,1,"only the superseded session's binding is disposed");
+  assert.equal(creates,1);assert.equal(disposes,0,"both sessions share the connection's one binding");
   // Capacity still counts connections: another connection cannot take the single slot.
   const other=await init("k1",3);assert.equal(other.status,429);await other.body.cancel();
  }finally{await h.close();}

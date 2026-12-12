@@ -2,12 +2,14 @@
 
 Authority: the only execution order and exit conditions. Scope is PROJECT_CHARTER R20-D01–D10. One ACTIVE Issue #2 and PR #92. Technical basis is DESIGN; per-stage implementation units are in CODEX_IMPLEMENTATION; defects are in AUDIT_REMEDIATION; cases, metrics and thresholds are in TEST_PLAN. Stages are executed as bundles inside Issue #2; no per-finding Issue or Work Packet.
 
-- Owner decision 2026-12-12: concurrent connections per member, grant 24h idle / 48h max, member sign-in 24h idle, site browser stays open until the site's own session ends (no fixed idle close), LRU caps per member and per service
+- Owner decision 2026-12-12: concurrent connections per member, grant 24h idle / 48h max, member sign-in 24h idle, site browser stays open until the site's own session ends (no fixed idle close), LRU caps per connection and per service for registered sites
 
 | Unit | Owner request | Work |
 |---|---|---|
 | C16 | 2026-12-12 | Apply member time zones and optional locales to new browser contexts. Report the context settings in captures and browser session status. |
 | C17 | 2026-12-12 | Address ChatGPT L3 findings for original link downloads, enlarged image observation, table rows, readiness and point diagnostics, and native hand-back. Verify Chromium fixtures in the integration tree and confirm on a fresh L3 candidate. |
+| C19 | 2026-12-12 | Give concurrent connections independent registered site sessions with shared encrypted sign-in, single-login admission, and member-and-site-wide logout and revocation. Verify with the Chromium fixture and simultaneous ChatGPT and Claude sessions. |
+| C20 | 2026-12-12 | Let one OAuth connection hold several concurrent MCP sessions (bounded, default 8) on one browser binding instead of superseding the earlier session, so a client that opens a few sessions at once no longer gets "Session terminated". Evict only idle sessions at the bound; end the binding with the last session. Verify with ChatGPT GUI menu navigation on dev. |
 
 ## O-12 — Direct Native RDP replacement (owner decision 2026-12-12)
 

@@ -24,11 +24,12 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
     !Number.isSafeInteger(maxAdditionalSites)||maxAdditionalSites<0)throw Error("Invalid workspace capacity");
  let http,closed=false,consent,additionalSites=0;
  const siteCapacity={limit:maxActiveSitesPerService,usage:0};
- const native=new Map(),siteOwners=new Map(),revokingMembers=new Map();
+ const native=new Map(),siteOwners=new Map(),revokingMembers=new Map(),purgingMembers=new Map();
  const memberOf=new Map();   // connection -> signed-in member (service mode), for revocation by member
  const memberApprovals=new Map(),preparing=new Set(),invalidOwners=new Set(),terminalOwners=new Set();
- // Soft grant loss retains a member workspace until replacement authorization or the last live site ends.
+ // Soft grant loss retains a workspace for the same member and OAuth client redirect.
  const detached=new Map();
+ const replacementKey=(member,request)=>JSON.stringify([member,request.client_id,request.redirect_uri]);
  const SOFT_REVOCATIONS=new Set(["refresh_failed","expired","replaced"]);
  // Service-private, bounded metadata only. No tool exposes this buffer.
  const audit=[];
@@ -38,7 +39,8 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
  }
  const u=new URL(resource),issuer=new URL(u.origin+"/"),metadata=new URL("/.well-known/oauth-protected-resource/mcp",issuer).href;
  function attachWorkspace(entry,member,phase){
-   const workspace=createBrowserWorkspace({owner:entry.owner,member,resource,capacity:maxActiveSitesPerConnection,registry:typeof member==="string"?registry:null,requestTtlMs:siteRequestTtlMs,waitCleanup,sessionPersistence,onDiagnostic:sessionPersistence?.onDiagnostic??onDiagnostic,siteOwners,siteCapacity:registry&&typeof member==="string"?siteCapacity:null,prepareRegistered,preparePublic,
+   const workspace=createBrowserWorkspace({owner:entry.owner,member,resource,capacity:maxActiveSitesPerConnection,registry:typeof member==="string"?registry:null,requestTtlMs:siteRequestTtlMs,waitCleanup,sessionPersistence,onDiagnostic:sessionPersistence?.onDiagnostic??onDiagnostic,siteOwners,linkScope:registry&&siteConsentRouter?randomUUID():null,siteCapacity:registry&&typeof member==="string"?siteCapacity:null,prepareRegistered,preparePublic,
+     isRevoking:()=>revokingMembers.has(member)||purgingMembers.has(member),
      siteLifecycle:!!siteConsentRouter&&typeof member==="string",
      onNoReady:()=>{if(entry.detached)void disposeNative(entry.owner);},
      reserve:()=>{if(closed||additionalSites>=maxAdditionalSites)return false;additionalSites++;return true;},
@@ -85,7 +87,7 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
  }
  async function disposeNative(owner,reason=closed?"shutdown":"disconnected"){
    const entry=native.get(owner);if(!entry)return;
-   {const member=memberOf.get(owner);if(member!==undefined&&detached.get(member)===owner)detached.delete(member);}
+   if(detached.get(entry.replacementKey)===owner)detached.delete(entry.replacementKey);
    memberOf.delete(owner);entry.detached=false;
    if(!entry.disposal)entry.disposal=entry.workspace.close(reason).then(async clean=>{
      if(clean&&entry.connectionOnly){
@@ -114,24 +116,28 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
    const entry=native.get(owner),member=memberOf.get(owner);
    if(!entry||entry.disposal||closed||typeof member!=="string"||preparing.has(owner)||invalidOwners.has(owner)||terminalOwners.has(owner))return false;
    if(!entry.workspace.hasReadySite()||!entry.workspace.suspend())return false;
-   const previous=detached.get(member);
-   entry.detached=true;entry.adopted=false;detached.set(member,owner);
+   const previous=detached.get(entry.replacementKey);
+   entry.detached=true;entry.adopted=false;detached.set(entry.replacementKey,owner);
    if(previous!==undefined&&previous!==owner)void disposeNative(previous).catch(()=>{});
    return true;
  }
  // Claim a detached workspace before any asynchronous profile checks.
- async function adopt(member,owner,request){
-   const old=detached.get(member),entry=old===undefined?undefined:native.get(old);
+ async function adopt(member,owner,request,replacedOwner){
+   const key=replacementKey(member,request);
+   const old=detached.get(key),entry=old===undefined?undefined:native.get(old);
    if(!entry||entry.disposal||!entry.detached)return false;
-   detached.delete(member);entry.detached=false;entry.adopted=true;
+   // A client registration may back several concurrent grants. An explicit replacement identifies its predecessor.
+   if(replacedOwner!==undefined?old!==replacedOwner:[...native.values()].some(peer=>
+     peer!==entry&&peer.replacementKey===key&&!peer.detached&&!peer.disposal))return false;
+   detached.delete(key);entry.detached=false;entry.adopted=true;
    native.delete(old);memberOf.delete(old);entry.owner=owner;native.set(owner,entry);memberOf.set(owner,member);
    preparing.add(owner);
    let adopted=false;
    try{
      await entry.detachDrain;
      const primaryMatches=()=>{
-       const key=adoptionKey===null?null:adoptionKey(member);
-       return key!==undefined&&key===entry.profileKey;
+       const profileKey=adoptionKey===null?null:adoptionKey(member);
+       return profileKey!==undefined&&profileKey===entry.profileKey;
      };
      adopted=await entry.workspace.adopt({owner,member,waitCleanup,stillMatches:site=>site.profile?.site_id?
        !registry.changing(member,site.id)&&registry.select(member,site.id).site?.origin===site.profile.origin:site!==entry.primary||primaryMatches(),matches:site=>{
@@ -187,7 +193,7 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
    // Service mode: the member who signed in on the trusted consent page rides along.
    const member=consent?.member()??null;
    if(typeof member!=="string")return prepareApproved(request,Object.freeze({member}));
-   if(memberApprovals.has(member)||revokingMembers.has(member))return false;
+   if(memberApprovals.has(member)||revokingMembers.has(member)||purgingMembers.has(member))return false;
    const approval=new AbortController();
    const current=()=>!closed&&!request.signal.aborted&&!approval.signal.aborted;
    memberApprovals.set(member,approval);
@@ -196,15 +202,19 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
        const entry=native.get(owner);
        return id===member&&!entry.detached&&!entry.disposal;
      }).map(([owner])=>owner);
+     let replacedOwner;
      if(own.length>=maxConnectionsPerMember){
        // Code exchanges already in progress still occupy a slot but cannot be replaced.
        const oldest=own.filter(enrollment.hasGrant)
          .sort((a,b)=>enrollment.grantUsage(a)-enrollment.grantUsage(b))[0];
        if(!oldest)return false;
+       replacedOwner=oldest;
        await enrollment.revokeConnection(oldest,"replaced");
+       const replaced=native.get(oldest);
+       if(replaced?.detached&&replaced.replacementKey!==replacementKey(member,request))await disposeNative(oldest);
      }
      if(!current())return false;
-     if(await adopt(member,request.connection_id,request))return current();
+     if(await adopt(member,request.connection_id,request,replacedOwner))return current();
      if(!current())return false;
      return await prepareApproved(request,Object.freeze({member,current}));
    }finally{memberApprovals.delete(member);}
@@ -228,7 +238,7 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
    const connectionOnly=preparePublic!==null&&profileKey===memberConnectionProfile;
    // A grant brought back after a restart is only valid without a browser sign-in; never start one on its behalf.
    if(context.rehydrate===true&&!connectionOnly){context.abort?.();note("rehydrate_refused");return false;}
-   const entry={owner,profileKey,connectionOnly,binding:Promise.resolve().then(async()=>prepareNativeBinding(request,reason=>endPrimary(entry,reason),
+   const entry={owner,profileKey,connectionOnly,replacementKey:replacementKey(context.member,request),binding:Promise.resolve().then(async()=>prepareNativeBinding(request,reason=>endPrimary(entry,reason),
      connectionOnly?undefined:await entry.workspace.primaryOptions(entry.primary)))};
    attachWorkspace(entry,context.member,"human_login");
    native.set(owner,entry);preparing.add(owner);
@@ -256,9 +266,18 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
      const revokeState=!closed&&!SOFT_REVOCATIONS.has(reason);
      const member=memberOf.get(id);
      const cleanup=keep?null:(async()=>{
-       await disposeNative(id,revokeState?"closed_revoked":undefined);
-       if(revokeState&&member&&sessionPersistence&&!terminalOwners.has(id)&&!revokingMembers.has(member))
-         await revokeSessionState(member);
+       const purge=revokeState&&member&&!terminalOwners.has(id)&&!revokingMembers.has(member);
+       if(purge)purgingMembers.set(member,(purgingMembers.get(member)??0)+1);
+       try{
+         await Promise.all([disposeNative(id,revokeState?"closed_revoked":undefined),purge?closeRegisteredClaims(member):null]);
+         if(purge&&sessionPersistence)await revokeSessionState(member);
+       }finally{
+         if(purge){
+           const remaining=purgingMembers.get(member)-1;
+           if(remaining)purgingMembers.set(member,remaining);
+           else purgingMembers.delete(member);
+         }
+       }
      })();
      const drain=http?.revokeOwner(id,{drainResponses:terminalOwners.has(id)});
      if(keep)entry.detachDrain=Promise.resolve(drain).catch(()=>{});
@@ -327,21 +346,29 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
    try{return await cleanup;}
    finally{revokingMembers.delete(member);}
  }
+ function closeRegisteredClaims(member,id){
+   const claims=[...siteOwners.values()].filter(claim=>claim.member===member&&(id===undefined||claim.id===id));
+   return waitCleanup(Promise.all(claims.map(claim=>claim.close("closed_revoked"))).then(results=>results.every(Boolean)));
+ }
  function beginSite(details){return liveEntry(details.connection)?.workspace.beginSite(details)??null;}
  if(siteConsentRouter){
-   // A member may hold several live connections. A site that one of them already works on (pending or signed in)
-   // belongs to that connection, so a sign-in link opens it there instead of creating a second session elsewhere.
-   const siteEntry=(member,id)=>{
-     let first=null;
+   // Assistant links identify their workspace. Legacy console links resolve within the signed-in member.
+   const siteEntry=(member,id,scope)=>{
+     let first=null,working=null;
      for(const [owner,identity] of memberOf){
        if(identity!==member)continue;
        const entry=liveEntry(owner);
        if(!entry)continue;
+       if(scope!==undefined){
+         if(entry.workspace.registered?.linkScope===scope)return entry;
+         continue;
+       }
        first??=entry;
        const held=entry.workspace.registered?.status(id);
-       if(held&&(held.active||held.auth_state!=="none"))return entry;
+       if(held?.login_url)return entry;
+       if(held?.active)working??=entry;
      }
-     return first;
+     return working??first;
    };
    attachWorkingSites?.({
      revokeMember,
@@ -349,7 +376,7 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
      activate:(member,id,reason)=>siteEntry(member,id)?.workspace.registered?.activate(id,reason),
      close:(member,id)=>{
        const entry=siteEntry(member,id);
-       return entry?.workspace.registered?waitCleanup(entry.workspace.registered.close(id)):true;
+       return entry?.workspace.registered?waitCleanup(entry.workspace.registered.close(id)):closeRegisteredClaims(member,id);
      }
    });
    function ticketEntry(member,request){
@@ -365,7 +392,7 @@ export async function openBrowserGateway({resource,createProductMcpServer,redire
        const entries=[...memberOf].filter(([,id])=>id===member).map(([owner])=>liveEntry(owner)).filter(Boolean);
        return entries.length===1?entries[0].workspace.requestSite():null;
      },
-     activate:(member,id)=>siteEntry(member,id)?.workspace.registered?.activate(id),
+     activate:(member,id,scope)=>siteEntry(member,id,scope)?.workspace.registered?.activate(id),
      ticket:(member,request)=>ticketEntry(member,request)?.workspace.registered?.ticket(member,request),
      viewer:(member,id,url)=>siteEntry(member,id)?.workspace.registered?.viewer(id,url),
      has:(member,request)=>ticketEntry(member,request)!==null,

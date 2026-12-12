@@ -24,13 +24,15 @@ export function createSiteConsent({origin,session,page,escape,validate,sites,pre
  function direct(req,res){
   const key=token(req.query.site_id)?"site_id":token(req.query.request)?"request":null;
   if(!key){res.sendStatus(404);return null;}
+  const scope=req.query.workspace;
+  if(scope!==undefined&&(key!=="site_id"||!token(scope))){res.sendStatus(404);return null;}
   const owner=session(req);
-  if(owner)return {owner,key,value:req.query[key]};
-  const target=path+"?"+key+"="+req.query[key];
-  if(req.query.b!=="1")page(res,'<meta http-equiv="refresh" content="0;url='+target+'&amp;b=1">'+
-   '<h1>Opening the sign-in</h1><p><a href="'+target+'&amp;b=1">Continue</a></p>');
+  if(owner)return {owner,key,value:req.query[key],scope};
+  const target=path+"?"+key+"="+req.query[key]+(scope?"&workspace="+scope:"");
+  if(req.query.b!=="1")page(res,'<meta http-equiv="refresh" content="0;url='+escape(target)+'&amp;b=1">'+
+   '<h1>Opening the sign-in</h1><p><a href="'+escape(target)+'&amp;b=1">Continue</a></p>');
   else page(res,'<h1>Sign in to continue</h1><p>Sign in with your own member name and invitation code.</p>'+
-   '<form method="post" action="/native-login/member/session">'+hidden("next",target)+
+   '<form method="post" action="/native-login/member/session">'+hidden("next",escape(target))+
    '<label>Member <input name="member" autocomplete="username" required></label> '+
    '<label>Invitation code <input name="code" type="password" autocomplete="off" required></label> <button>Sign in</button></form>'+
    "<p>Use your own invitation code here. Never enter the target site's password on this page.</p>");
@@ -38,7 +40,7 @@ export function createSiteConsent({origin,session,page,escape,validate,sites,pre
  }
  const ready=(res,site)=>page(res,"<h1>"+escape(site.alias)+" is already signed in</h1><p>"+escape(site.origin)+
   "</p><p>Your assistant can continue now. You can close this tab.</p>");
- async function openTicket(req,res,owner,request){
+ async function openTicket(req,res,owner,request,scope){
   if(!token(request)||!sites.has(owner.member,request))return res.sendStatus(404);
   const saved=sites.ticket(owner.member,request);
   if(!saved)return res.sendStatus(404);
@@ -49,11 +51,11 @@ export function createSiteConsent({origin,session,page,escape,validate,sites,pre
    stage="begin";
    let viewerUrl;
    const site=sites.begin(owner.member,request,profile,options=>prepare({
-    ...options,owner:owner.member,onViewer:url=>{viewerUrl=url;sites.viewer(owner.member,saved.site_id,url);}
+    ...options,owner:owner.member,onViewer:url=>{viewerUrl=url;if(options.onViewer)options.onViewer(url);else sites.viewer(owner.member,saved.site_id,url);}
    }));
    if(!site){
     // A second tab or a double click: the first request already opened this sign-in, so show that viewer.
-    const again=await sites.activate(owner.member,saved.site_id);
+    const again=await sites.activate(owner.member,saved.site_id,scope);
     const known=again?.login_url;
     if(known&&!new URL(known).searchParams.get("request")&&session(req)?.key===owner.key)return res.redirect(303,known);
     return res.sendStatus(404);
@@ -68,22 +70,22 @@ export function createSiteConsent({origin,session,page,escape,validate,sites,pre
    return res.redirect(303,viewerUrl);
   }catch(error){failed(stage,error);return page(res,"<h1>Site could not be opened</h1><p>Check the HTTPS origin and certificate.</p>",400);}
  }
- async function openSite(req,res,owner,siteId){
+ async function openSite(req,res,owner,siteId,scope){
   const site=registry.select(owner.member,siteId).site;
   if(site?.site_id!==siteId)return res.sendStatus(404);
-  const activated=await sites.activate(owner.member,siteId);
+  const activated=await sites.activate(owner.member,siteId,scope);
   if(session(req)?.key!==owner.key)return res.sendStatus(401);
   // A hand-over keeps the site signed in but gives the person the browser: show them the viewer, not "already signed in".
   if(activated?.auth_state==="ready"&&activated.control!=="human")return ready(res,site);
   if(!activated?.login_url)return page(res,"<h1>Site unavailable</h1><p>"+escape(activated?.status??"CONNECT_VIA_ASSISTANT")+"</p>",409);
   const request=new URL(activated.login_url).searchParams.get("request");
-  return request?openTicket(req,res,owner,request):res.redirect(303,activated.login_url);
+  return request?openTicket(req,res,owner,request,scope):res.redirect(303,activated.login_url);
  }
  router.get("/",async(req,res)=>{
   if(registry){
    const step=direct(req,res);
    if(!step)return;
-   return step.key==="site_id"?openSite(req,res,step.owner,step.value):openTicket(req,res,step.owner,step.value);
+   return step.key==="site_id"?openSite(req,res,step.owner,step.value,step.scope):openTicket(req,res,step.owner,step.value);
   }
   const owner=current(req,res);
   if(!owner)return;

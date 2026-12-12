@@ -150,6 +150,15 @@ test("readers enforce size, file type and diagnostics drop unknown fields; the C
  }finally{await rm(paths.dir,{recursive:true,force:true});}
 });
 
+test("C19 concurrent registered session diagnostics record only site ID and count",()=>{
+ const lines=[],log=diagnosticLogger(line=>lines.push(JSON.parse(line)));
+ const site_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+ log({kind:"concurrent_site_sessions",site_id,count:2,member:"fixture",cookie:"fixture"});
+ log({kind:"concurrent_site_sessions",site_id,count:1});
+ log({kind:"concurrent_site_sessions",site_id:"invalid",count:2});
+ assert.deepEqual(lines,[{event:"concurrent_site_sessions",site_id,count:2}]);
+});
+
 test("client metadata discovery diagnostics log the reason only",()=>{
  const lines=[];const log=diagnosticLogger(line=>lines.push(line));
  log({kind:"client_metadata",reason:"address_forbidden",address:"10.0.0.1",document:{client_secret:"x"},url:"https://c.invalid/x"});

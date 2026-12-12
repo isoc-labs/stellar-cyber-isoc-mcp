@@ -165,6 +165,26 @@ test("idle expiry: background status polling never extends a session, real tool 
  }finally{clearTimeout(keepAlive);}
 });
 
+test("idle expiry never closes the browser under a tool call that outlasts the idle limit",async()=>{
+ const keepAlive=setTimeout(()=>{},5000);
+ try{
+  const slowCall=fixture({sessionTtlMs:null,idleTtlMs:150});
+  assert.equal(await slowCall.binding.returnControl(),true);
+  const read=slowCall.page.evaluate;
+  let delay=0;
+  slowCall.page.evaluate=async(fn,args)=>{if(delay&&args?.op?.id==="user.current")await sleep(delay);return read(fn,args);};
+  delay=450;
+  const result=await slowCall.binding.proof.compareVisibleIdentifier();
+  assert.equal(result.authenticated,true,"the call finished on a live browser");
+  assert.equal(slowCall.state.closed,0,"the idle limit did not end the session during the call");
+  delay=0;
+  const t0=Date.now();
+  await once(slowCall.state.notifications,"cleanup");
+  assert.ok(Date.now()-t0<450,"silence after the call still closes the session at the idle limit");
+  assert.equal(slowCall.state.closed,1);
+ }finally{clearTimeout(keepAlive);}
+});
+
 test("idle limit configuration is validated",()=>{
  assert.throws(()=>fixture({sessionTtlMs:null}),/Invalid trusted Playwright binding/);
  for(const idleTtlMs of [0,-1,1.5,"1",2**31])assert.throws(()=>fixture({idleTtlMs}),/Invalid trusted Playwright binding/);

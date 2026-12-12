@@ -3,9 +3,10 @@
 // lost grant must not end the DP session; only a real DP-session end, explicit logout, idle limit, removal of the
 // member, shutdown or a replayed refresh token (a security event) does.
 import "./session_persistence_wiring.test.mjs";
+import {memberConnectionProfile} from "./browser_workspace.mjs";
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {randomBytes,createHash} from "node:crypto";
+import {randomBytes,createHash,randomUUID} from "node:crypto";
 import {createMemberChannel,hashInvitation} from "./member_channel.mjs";
 import {openRemoteGateway} from "./remote_gateway.mjs";
 const resource="https://fixture.invalid/mcp",origin=new URL(resource).origin,redirect="https://client.invalid/callback";
@@ -27,13 +28,18 @@ async function harness(options={}){
    return {proof:{status,compareVisibleIdentifier:status},dispose:async()=>{state.disposed++;},close:async()=>{}};},
   ...options});
  const base=new URL(gateway.url).origin;
- const reg=await fetch(base+"/register",{method:"POST",headers:{"Content-Type":"application/json",Origin:origin},body:JSON.stringify({redirect_uris:[redirect],token_endpoint_auth_method:"none"})});
- const client=await reg.json();
+ const register=async()=>{
+  const response=await fetch(base+"/register",{method:"POST",headers:{"Content-Type":"application/json",Origin:origin},
+   body:JSON.stringify({redirect_uris:[redirect],token_endpoint_auth_method:"none"})});
+  assert.equal(response.status,201);
+  return response.json();
+ };
+ const client=await register();
  const form=body=>({method:"POST",headers:{Origin:origin,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams(body)});
  // One complete connection of a member: consent, the same-tab flight, then the token exchange.
- async function authorize(member,{memberCookie="m="+member,expectedStatus=200}={}){
+ async function authorize(member,{memberCookie="m="+member,expectedStatus=200,oauthClient=client}={}){
   const verifier=randomBytes(32).toString("base64url");
-  const args={client_id:client.client_id,redirect_uri:redirect,response_type:"code",code_challenge:createHash("sha256").update(verifier).digest("base64url"),code_challenge_method:"S256",resource,state:"s"};
+  const args={client_id:oauthClient.client_id,redirect_uri:redirect,response_type:"code",code_challenge:createHash("sha256").update(verifier).digest("base64url"),code_challenge_method:"S256",resource,state:"s"};
   const page=await fetch(base+"/authorize?"+new URLSearchParams(args),{redirect:"manual",headers:{Cookie:memberCookie}});
   assert.equal(page.status,expectedStatus);
   if(expectedStatus!==200){await page.body.cancel();return null;}
@@ -49,7 +55,7 @@ async function harness(options={}){
    if(!location)await pause(20);
   }
   assert.ok(location,"the authorization completes");
-  const response=await fetch(base+"/token",form({grant_type:"authorization_code",client_id:client.client_id,code:location.searchParams.get("code"),code_verifier:verifier,redirect_uri:redirect,resource}));
+  const response=await fetch(base+"/token",form({grant_type:"authorization_code",client_id:oauthClient.client_id,code:location.searchParams.get("code"),code_verifier:verifier,redirect_uri:redirect,resource}));
   assert.equal(response.status,200);
   return response.json();
  }
@@ -72,7 +78,7 @@ async function harness(options={}){
   assert.equal(response.status,200);
   await response.body.cancel();
  });
- return {gateway,state,base,client,authorize,refresh,mcp,initialize,list,advance,expire,revoke};
+ return {gateway,state,base,client,register,authorize,refresh,mcp,initialize,list,advance,expire,revoke};
 }
 
 test("refresh, parallel calls and a lost refresh response keep one MCP session and one DP session",{timeout:30000},async()=>{
@@ -101,7 +107,7 @@ test("refresh, parallel calls and a lost refresh response keep one MCP session a
  }finally{await h.gateway.close();}
 });
 
-test("a reconnect supersedes the MCP session and keeps the DP session",{timeout:30000},async()=>{
+test("a second MCP session joins the connection, keeps the DP session and leaves the first usable (C20)",{timeout:30000},async()=>{
  const h=await harness();
  try{
   const tokens=await h.authorize("alice");
@@ -109,7 +115,7 @@ test("a reconnect supersedes the MCP session and keeps the DP session",{timeout:
   const after=await h.initialize(tokens.access_token);
   assert.notEqual(before,after);
   assert.equal(await h.list(tokens.access_token,after,2),200);
-  assert.equal(await h.list(tokens.access_token,before,3),404,"the replaced transport session is gone");
+  assert.equal(await h.list(tokens.access_token,before,3),200,"the earlier transport session stays usable");
   assert.equal(h.state.allocations,1);assert.equal(h.state.disposed,0);
  }finally{await h.gateway.close();}
 });
@@ -338,6 +344,63 @@ test("UB14 the replacement grant owns the surviving sites and the former grant c
   assert.equal(disposed,1);
   await h.revoke(replacement.refresh_token);
   await until(()=>disposed===2&&h.state.disposed===1,"every revoked site closes");
+ }finally{await h.gateway.close();}
+});
+
+test("C19 registered control links select their own connection and hard revocation closes all holders",async()=>{
+ const record={site_id:randomUUID(),origin:"https://c19.example",kind:"generic",generic:true};
+ let sites,disposed=0,prepareCount=0,saved;
+ const registry={
+   list:member=>member==="alice"?[record]:[],
+   select:(member,id)=>member==="alice"&&id===record.site_id?{status:"OK",site:record}:{status:"SITE_UNAVAILABLE"},
+   changing:()=>false,prepare:async()=>record
+ };
+ const binding=()=>{
+   // Like a real binding: the page's ui is the binding's ui and stays the same object on every listing.
+   const page=randomUUID(),ui={snapshot:()=>({status:"OK",data:{page}})};
+   return {browserControlAvailable:()=>true,ui,listPages:()=>[{id:page,ui}],
+     captureState:async()=>({cookies:[],origins:[]}),dispose:async()=>{disposed++;},
+     reauthenticate:async()=>origin+"/native-login/"+randomUUID()+"/"};
+ };
+ const h=await harness({registry,adoptionKey:()=>memberConnectionProfile,preparePublic:()=>assert.fail(),
+   siteConsentRouter:controller=>{sites=controller;return (_req,_res,next)=>next();},
+   sessionPersistence:{periodicMs:60000,store:{
+     load:async()=>saved,save:async({state})=>{saved={state,savedAt:Date.now()};},remove:async()=>{saved=undefined;},
+     removeMember:async()=>{saved=undefined;}
+   }},
+   prepareRegistered:async({onRestoreResult})=>{prepareCount++;await onRestoreResult({outcome:"RESTORED"});return binding();}
+ });
+ try{
+   let requestId=2;
+   const connect=async (member,oauthClient)=>{
+     const {access_token,refresh_token}=await h.authorize(member,{oauthClient});
+     const sid=await h.initialize(access_token);
+     return {refresh_token,call:async(name,args={site_id:record.site_id})=>{
+       const response=await h.mcp(access_token,{jsonrpc:"2.0",id:requestId++,method:"tools/call",params:{name,arguments:args}},sid);
+       assert.equal(response.status,200);
+       return JSON.parse((await response.json()).result.content[0].text);
+     }};
+   };
+   const a=await connect("alice"),b=await connect("alice",await h.register());
+   assert.equal((await b.call("auth_status")).active,false);
+   const opened=await sites.activate("alice",record.site_id);
+   const attempt=sites.begin("alice",new URL(opened.login_url).searchParams.get("request"),record,binding);
+   assert.equal(await attempt.verify(),true);
+   assert.equal((await b.call("site_login")).auth_state,"ready");
+   assert.equal(prepareCount,1);
+   const aPage=(await a.call("browser_snapshot")).data.page,bPage=(await b.call("browser_snapshot")).data.page;
+   assert.notEqual(aPage,bPage);
+   assert.equal((await a.call("browser_snapshot",{site_id:record.site_id,page_id:bPage})).status,"ROUTE_UNAVAILABLE");
+   const control=await b.call("site_request_control");
+   assert.equal(control.control,"human");
+   const scope=new URL(control.control_url).searchParams.get("workspace");
+   assert.ok(scope);
+   assert.equal((await sites.activate("alice",record.site_id,scope)).control,"human");
+   assert.equal(await sites.activate("bob",record.site_id,scope),undefined);
+   assert.equal((await a.call("browser_snapshot")).data.page,aPage);
+   await h.revoke(a.refresh_token);
+   await until(()=>disposed===2,"hard revoke closes both registered browsers");
+   assert.equal((await b.call("auth_status")).active,false);
  }finally{await h.gateway.close();}
 });
 

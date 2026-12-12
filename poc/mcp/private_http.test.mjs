@@ -244,20 +244,22 @@ test("reset during an incomplete MCP POST logs its transport stage without reque
  }finally{socket.destroy();await h.close();}
 });
 
-test("C05 a client that disconnects while its previous session is being replaced never allocates a replacement binding",{timeout:8000},async()=>{
- let created=0,releaseDispose,disposeStarted;
+test("C05 a client that disconnects while it opens another session on its connection never allocates a replacement binding",{timeout:8000},async()=>{
+ let created=0,releaseDispose,disposeStarted,block=false;
  const started=new Promise(resolve=>{disposeStarted=resolve;});
- const h=await openPrivateHttp({maxSessions:2,authorize:async()=>"owner-a",
+ const h=await openPrivateHttp({maxSessions:2,authorize:async()=>{
+     if(block&&!releaseDispose){disposeStarted();await new Promise(resolve=>{releaseDispose=resolve;});}
+     return "owner-a";
+   },
    createBinding:async()=>{
-     const n=++created;
-     return {proof:{status:async()=>({authenticated:false}),compareVisibleIdentifier:async()=>null},
-       dispose:async()=>{if(n===1){disposeStarted();await new Promise(resolve=>{releaseDispose=resolve;});}}};
+     ++created;
+     return {proof:{status:async()=>({authenticated:false}),compareVisibleIdentifier:async()=>null},dispose:async()=>{}};
    }});
  const headers={Authorization:"Bearer fixture",Accept:"application/json, text/event-stream","Content-Type":"application/json"};
  const body=JSON.stringify({jsonrpc:"2.0",id:1,method:"initialize",params:{protocolVersion:"2025-06-18",capabilities:{},clientInfo:{name:"fixture",version:"1"}}});
  try{
    const first=await fetch(h.url,{method:"POST",headers,body});
-   assert.equal(first.status,200);await first.body.cancel();assert.equal(created,1);
+   assert.equal(first.status,200);await first.body.cancel();assert.equal(created,1);block=true;
    const abort=new AbortController();
    const second=fetch(h.url,{method:"POST",headers,body,signal:abort.signal}).then(r=>r.status,()=>"aborted");
    await started;abort.abort();assert.equal(await second,"aborted");

@@ -29,8 +29,8 @@ export function createBrowserController({resource,authorizeOwner,admit,publishLo
      return {...lease,url:url.origin+"/native-login/"+lease.id+"/"};
    };
  }
- async function openWithRestore(options,{restoreState,onRestoreResult,beforeIdleClose}={}){
-   const lifecycle=beforeIdleClose?{beforeIdleClose}:{};
+ async function openWithRestore(options,{restoreState,onRestoreResult,beforeIdleClose,preserveOnDispose}={}){
+   const lifecycle={...(beforeIdleClose?{beforeIdleClose}:{}),...(preserveOnDispose?{preserveOnDispose}:{})};
    if(!restoreState)return openBinding({...options,...lifecycle});
    let restored=false,restoreError;
    let binding;
