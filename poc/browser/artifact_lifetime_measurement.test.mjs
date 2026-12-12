@@ -139,7 +139,10 @@ test("capture and file reads refresh to the absolute cap and expiry releases quo
  for(let i=0;i<8;i++)assert.equal(capture(store).status,"OK");
  const complete=download(store,Buffer.alloc(1)).data;
  assert.equal((await store.read(complete.id,{offset:0})).status,"OK");
- assert.deepEqual(await store.read(complete.id),{status:"NOT_OBSERVED"});
+ // A delivered file stays readable for a retry until its window ends, then reports that it expired.
+ assert.equal((await store.read(complete.id)).status,"OK");
+ t.mock.timers.tick(fileLimits.redelivery);
+ assert.equal((await store.read(complete.id)).status,"ARTIFACT_EXPIRED");
 });
 
 test("expiry records are binding-private, bounded and cleared on logout or close",async t=>{

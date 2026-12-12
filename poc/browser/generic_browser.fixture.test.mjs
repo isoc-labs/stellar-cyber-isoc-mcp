@@ -1003,7 +1003,8 @@ test("UB10 ten universal bindings transfer concurrently with isolated spool budg
     digest.update(file.data.bytes);
    }
    assert.equal(digest.digest("hex"),sha256);
-   assert.deepEqual((await binding.ui.artifact_list({})).data.artifacts,[]);
+   // A fully read file stays listed for a bounded retry window, so a client whose response was lost can fetch again.
+   assert.deepEqual((await binding.ui.artifact_list({})).data.artifacts.map(item=>item.id),[id]);
   }));
  }finally{
   try{await Promise.allSettled(bindings.map(binding=>binding.dispose()));}finally{await app.close();}

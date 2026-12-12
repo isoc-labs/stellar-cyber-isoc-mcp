@@ -8,7 +8,7 @@ import {createSessionArtifacts} from "./session_artifacts.mjs";
 import {createFileSpool,downloadMime,safeLeaf} from "./file_spool.mjs";
 import {sweepStaleBrowserProfiles} from "./browser_runtime_cleanup.mjs";
 
-test("opaque staged bytes are hashed, read by range, isolated, and evicted after delivery",async t=>{
+test("opaque staged bytes are hashed, read by range, isolated, and kept for redelivery after delivery",async t=>{
  const root=await mkdtemp(join(tmpdir(),"isoc-test-"));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const spool=await createFileSpool(root);
@@ -38,7 +38,10 @@ test("opaque staged bytes are hashed, read by range, isolated, and evicted after
  tail.acknowledge(2,2);
  const head=await store.read(item.id,{offset:0,limit:2,deferDelivery:true});
  head.acknowledge(0,2);
- assert.equal((await store.read(item.id)).status,"NOT_OBSERVED");
+ // Delivery is not the client's receipt: a lost response can fetch the same bytes again.
+ const again=await store.read(item.id,{offset:0,limit:4});
+ assert.equal(again.status,"OK");
+ assert.deepEqual(again.data.bytes,bytes);
 });
 
 test("spool sweeps dead owners and preserves browser names separately from safe leaves",async t=>{
@@ -89,6 +92,56 @@ test("file quota, item cap, bad digest, unsafe leaves and expiry produce typed o
  await new Promise(resolve=>setTimeout(resolve,60));
  assert.deepEqual((await readdir(spool.directory)).sort(),[".isoc-owner","browser"]);
  ttlStore.close();
+});
+
+test("a delivered file stays readable for a bounded retry window, then expires; quota and clear still reclaim it",async t=>{
+ const root=await mkdtemp(join(tmpdir(),"isoc-test-"));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const spool=await createFileSpool(root);
+ // Mock clock: the window must not end between the lost response and the retry on a slow run.
+ t.mock.timers.enable({apis:["Date","setTimeout"],now:0});
+ const verify=async()=>({authenticated:true});
+ const limits={file:4,binding:5,global:5,items:3,ttl:5000,maxLifetime:10000,redelivery:80};
+ const store=createSessionArtifacts({origin:"https://example.test",verify,spool,limits});
+ t.after(()=>store.close());
+ const upload=bytes=>store.put({upload_id:randomUUID(),name:"r.bin",mime_type:"application/custom",
+   total_bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex"),offset:0,
+   data_base64:bytes.toString("base64")});
+ const bytes=Buffer.from([9,8,7]);
+ const {data:item}=await upload(bytes);
+ // The whole file goes out in one read, then the response is lost: the retry gets the same bytes.
+ const first=await store.read(item.id,{offset:0,limit:4,deferDelivery:true});
+ first.acknowledge(0,bytes.length);
+ const retry=await store.read(item.id,{offset:0,limit:4,deferDelivery:true});
+ assert.equal(retry.status,"OK");
+ assert.deepEqual(retry.data.bytes,bytes);
+ retry.acknowledge(0,bytes.length);
+ assert.ok(Date.parse(retry.data.metadata.expires_at)<=Date.now()+limits.redelivery,"retry keeps the short window");
+ // A delivered file is the first space given back when a new file needs it.
+ const {data:next}=await upload(Buffer.from([1,2,3]));
+ assert.equal(next.bytes,3);
+ const gone=await store.read(item.id,{offset:0});
+ assert.equal(gone.status,"ARTIFACT_EXPIRED");
+ // An unread file is never reclaimed for another one.
+ assert.equal((await upload(Buffer.from([4,5,6]))).status,"FILE_QUOTA");
+ // When giving back delivered files would still not be enough, none is given back.
+ const small=await upload(Buffer.from([1]));
+ assert.equal(small.status,"OK");
+ await store.read(small.data.id,{offset:0});
+ assert.equal((await upload(Buffer.from([1,2,3]))).status,"FILE_QUOTA");
+ assert.equal((await store.read(small.data.id,{offset:0})).status,"OK");
+ // The window ends on its own.
+ const read=await store.read(next.id,{offset:0,limit:4});
+ assert.equal(read.status,"OK");
+ t.mock.timers.tick(limits.redelivery+1);
+ assert.equal((await store.read(next.id,{offset:0})).status,"ARTIFACT_EXPIRED");
+ assert.deepEqual((await readdir(spool.directory)).sort(),[".isoc-owner","browser"]);
+ // Clear removes a delivered file inside its window too.
+ const {data:third}=await upload(Buffer.from([7]));
+ await store.read(third.id,{offset:0});
+ store.clear();
+ assert.equal((await store.read(third.id,{offset:0})).status,"NOT_OBSERVED");
+ assert.deepEqual((await readdir(spool.directory)).sort(),[".isoc-owner","browser"]);
 });
 
 test("download ingest moves opaque bytes, preserves names and rejects oversized files",async t=>{

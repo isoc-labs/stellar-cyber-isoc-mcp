@@ -785,7 +785,10 @@ async function runService(t,{authenticate=false,saturate=false,revoke=false,idle
        received.push(chunk);
      }
      assert.deepEqual(Buffer.concat(received),bytes);
-     assert.equal((await call(a,"artifact_fetch",{id:staged.id})).isError,true);
+     // The client's retry after a lost response gets the same first chunk again.
+     const retry=await call(a,"artifact_fetch",{id:staged.id,offset:0});
+     assert.equal(retry.isError,false);
+     assert.deepEqual(Buffer.from(retry.content[0].resource.blob,"base64"),received[0]);
      // Leave one partial transaction for logout to clean up.
      assert.equal((await put(0,bytes.subarray(0,size))).status,"OK");
     }

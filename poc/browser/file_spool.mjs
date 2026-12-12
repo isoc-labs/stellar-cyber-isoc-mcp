@@ -13,7 +13,9 @@ export const fileLimits=Object.freeze({
  file:setting("MAX_BYTES",64*MiB),binding:setting("BINDING_BYTES",128*MiB),
  global:setting("GLOBAL_BYTES",1024*MiB),items:setting("ITEMS",16),
  ttl:setting("TTL_MS",3600000),maxLifetime:setting("MAX_LIFETIME_MS",3600000),
- relay:setting("RELAY_BYTES",512*MiB)
+ relay:setting("RELAY_BYTES",512*MiB),
+ // How long a fully delivered file stays readable for a client retry; capped by ttl and maxLifetime.
+ redelivery:setting("REDELIVERY_MS",600000)
 });
 export const fileChunk=512*1024;
 export const fileId=value=>typeof value==="string"&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(value);

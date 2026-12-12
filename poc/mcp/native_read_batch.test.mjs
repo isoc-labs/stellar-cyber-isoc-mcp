@@ -686,7 +686,10 @@ test("universal file tools stage opaque bytes and deliver authenticated spool ra
    assert.equal(summary.chunk_sha256,hash(input.subarray(chunk)));
    assert.equal(summary.sha256,params.sha256);
    assert.equal(summary.complete,true);
-   assert.equal((await invoke("artifact_fetch",{id:item.id})).isError,true);
+   // A completed file can be fetched again for a retry, with the same whole-file digest.
+   const retry=JSON.parse((await invoke("artifact_fetch",{id:item.id,offset:chunk})).content[1].text);
+   assert.equal(retry.sha256,params.sha256);
+   assert.equal(retry.chunk_sha256,hash(input.subarray(chunk)));
    const jpeg={...params,upload_id:randomUUID(),name:"photo.jpg",mime_type:"image/jpeg"};
    const jpegPut=async(offset,bytes)=>JSON.parse((await invoke("file_put",{...jpeg,offset,data_base64:bytes.toString("base64")})).content[0].text);
    await jpegPut(0,input.subarray(0,chunk));

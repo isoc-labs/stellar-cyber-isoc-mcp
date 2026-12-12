@@ -15,6 +15,8 @@ const maxItems=8;
 export const captureArtifactLimits=Object.freeze({maxBytes,maxStoredBytes,maxItems});
 const maxExpiredRecords=64;
 const maxTimerDelay=2**31-1;
+// A fully delivered file stays readable for this long, so a client whose response was lost can fetch it again.
+const defaultRedelivery=10*60*1000;
 
 export const originalDownloadLimit=(kind,limits=fileLimits)=>kind==="image"?Math.min(maxBytes,limits.file):limits.file;
 
@@ -203,9 +205,31 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
   }
   // Merge successful response ranges. Receiving the final chunk alone does
   // not make a capture eligible for eviction.
+  // A delivered file is kept for a bounded redelivery window instead of being deleted at once: the server's
+  // send is not the client's receipt, and a lost response must be retryable. Quota pressure, the window's
+  // end, clear and close still remove it.
+  function retainDelivered(entry){
+    entry.delivered=true;
+    entry.ranges=[];
+    entry.deliveredAt=Date.now();
+    entry.redeliverUntil=entry.deliveredAt+(limits.redelivery??defaultRedelivery);
+    refresh(entry,entry.deliveredAt);
+  }
+  // Gives back delivered files, oldest first, only when that frees enough: a refusal keeps every retry intact.
+  function reclaimDelivered(enough,wouldFit){
+    const delivered=[...entries.values()].filter(entry=>entry.path&&entry.delivered&&entry.metadata&&!entry.uses)
+      .sort((left,right)=>left.deliveredAt-right.deliveredAt);
+    const freeable=delivered.reduce((sum,entry)=>sum+entry.reserved,0);
+    if(!wouldFit(freeable,delivered.length))return false;
+    for(const entry of delivered){
+      if(enough())return true;
+      remove(entry.id,Date.now());
+    }
+    return enough();
+  }
   function recordDelivery(entry,start,length){
     if(entry.path&&entry.metadata.bytes===0&&start===0&&length===0){
-      remove(entry.id);
+      if(!entry.delivered)retainDelivered(entry);
       return;
     }
     const size=entry.metadata.bytes;
@@ -222,7 +246,7 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
     }
     entry.delivered=start===0&&end===size;
     entry.ranges=entry.delivered?[]:[...ranges,[start,end]].sort(([left],[right])=>left-right);
-    if(entry.path&&entry.delivered)remove(entry.id);
+    if(entry.path&&entry.delivered)retainDelivered(entry);
   }
   async function read(id,{deferDelivery=false,offset,limit=fileChunk}={}){
     if(typeof id!=="string"||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id))return {status:"INVALID_INPUT"};
@@ -280,7 +304,7 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
     entry.timer.unref();
   }
   function refresh(entry,now){
-    const expiresAt=Math.min(entry.created+limits.maxLifetime,now+limits.ttl);
+    const expiresAt=Math.min(entry.created+limits.maxLifetime,now+limits.ttl,entry.redeliverUntil??Infinity);
     if(entry.expiresAt===expiresAt)return;
     clearTimeout(entry.timer);
     entry.expiresAt=expiresAt;
@@ -291,14 +315,17 @@ export function createSessionArtifacts({origin,verify,evictDelivered=false,valid
   function reserve(entry,bytes,path){
     if(bytes+entry.reserved>limits.file)return "FILE_TOO_LARGE";
     const temporary=spool?.usage(path)??{binding:0,global:0};
-    if(fileBytes+temporary.binding+bytes>limits.binding||globalFileBytes+temporary.global+bytes>limits.global)return "FILE_QUOTA";
+    const fits=()=>fileBytes+temporary.binding+bytes<=limits.binding&&globalFileBytes+temporary.global+bytes<=limits.global;
+    if(!fits()&&!reclaimDelivered(fits,freed=>fileBytes-freed+temporary.binding+bytes<=limits.binding&&
+       globalFileBytes-freed+temporary.global+bytes<=limits.global))return "FILE_QUOTA";
     entry.reserved+=bytes;
     fileBytes+=bytes;
     globalFileBytes+=bytes;
     return "OK";
   }
   function createEntry(id,name){
-    if(fileItems>=limits.items)return {status:"ARTIFACT_LIMIT"};
+    if(fileItems>=limits.items&&!reclaimDelivered(()=>fileItems<limits.items,(bytes,items)=>fileItems-items<limits.items))
+      return {status:"ARTIFACT_LIMIT"};
     const directory=join(spool.directory,id),leaf=safeLeaf(name),path=join(directory,leaf);
     mkdirSync(directory,{mode:0o700});
     const entry={id,directory,path,leaf,reserved:0,created:Date.now(),ranges:[],size:0,hash:createHash("sha256")};
