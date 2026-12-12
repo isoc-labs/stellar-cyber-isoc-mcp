@@ -457,7 +457,14 @@ test("universal readiness waits for tracked mutations and requests after witness
  events.emit("request",request);
  assert.equal((await ui.ready(input)).data.state,"STILL_LOADING");
  events.emit("requestfinished",request);
- assert.equal((await ui.ready({...input,wait_ms:300,quiet_ms:75})).data.state,"READY");
+ const ready=ui.ready({...input,wait_ms:300,quiet_ms:75});
+ const child={};
+ const churn=setTimeout(()=>{
+   events.emit("frameattached",child);
+   events.emit("framenavigated",child);
+   events.emit("framedetached",child);
+ },25);
+ try{assert.equal((await ready).data.state,"READY");}finally{clearTimeout(churn);}
  assert.deepEqual(await ui.ready({...input,quiet_ms:2001}),{status:"INVALID_INPUT"});
 });
 
@@ -670,10 +677,10 @@ test("a compact cursor expires with its observation after the fixed lifetime and
  Date.now.mock.mockImplementation(()=>now+301000);
  assert.equal(second.next_cursor,null);
  // A cursor works once: the one already read stays stale however late it is shown again.
- assert.deepEqual(await ui.observe({view:"compact",cursor:first.next_cursor}),{status:"STALE_REFERENCE"});
+ assert.deepEqual(await ui.observe({view:"compact",cursor:first.next_cursor}),{status:"STALE_REFERENCE",data:{reason:"observation_changed"}});
  const expired=(await ui.observe({view:"compact"})).data;
  Date.now.mock.mockImplementation(()=>now+301000+310000);
- assert.deepEqual(await ui.observe({view:"compact",cursor:expired.next_cursor}),{status:"STALE_REFERENCE"});
+ assert.deepEqual(await ui.observe({view:"compact",cursor:expired.next_cursor}),{status:"STALE_REFERENCE",data:{reason:"observation_changed"}});
  const fresh=(await ui.observe({view:"compact"})).data;
  assert.notEqual(fresh.revision,first.revision);
  const next=(await ui.observe({view:"compact",cursor:fresh.next_cursor})).data;
@@ -736,7 +743,7 @@ test("interactive cursor preserves one revision and references until replaced or
    assert.equal(inspected.status,"OK");
    assert.equal(inspected.data.name,item.name);
  }
- const stale={status:"STALE_REFERENCE"};
+ const stale={status:"STALE_REFERENCE",data:{reason:"observation_changed"}};
  assert.deepEqual(await ui.observe({view:"interactive",cursor:opaqueToken}),stale);
  const replaced=(await ui.observe({view:"interactive"})).data;
  await ui.observe({view:"compact"});
@@ -748,7 +755,7 @@ test("interactive cursor preserves one revision and references until replaced or
 
 test("adaptive content exposes capped pages and rejects mismatched, changed and expired revisions",async t=>{
  t.mock.method(Date,"now");
- const now=Date.now(),stale={status:"STALE_REFERENCE"};
+ const now=Date.now(),stale={status:"STALE_REFERENCE",data:{reason:"observation_changed"}};
  let text="x".repeat(20000)+"end";
  const page={url:()=>adaptiveOrigin+"/home",locator:selector=>selector==="body"?
    {evaluate:async()=>({text,links:[]})}:{count:async()=>0}};
@@ -794,9 +801,9 @@ test("adaptive content reports link truncation only when returning link addresse
 
 test("adaptive row pages expose only extracted cells and reject foreign or expired cursors",async t=>{
  t.mock.method(Date,"now");
- const now=Date.now(),stale={status:"STALE_REFERENCE"};
+ const now=Date.now(),stale={status:"STALE_REFERENCE",data:{reason:"observation_changed"}};
  const page={url:()=>adaptiveOrigin+"/home",locator:()=>({count:async()=>0}),
-   async evaluate(_extract,[,,{index,start,count}]){
+   async evaluate(_extract,[,{index,start,count}]){
      const rows=[{row_index:0,cells:["ordinary"]},{row_index:1,cells:["second"]}].slice(start,start+count);
      return {status:"OK",table_index:index,tables:2,rows,rendered_rows:2,total_rows:2,virtualized:false};
    }};
@@ -824,6 +831,9 @@ function resolutionFixture(){
    {ref:"f1e2",role:"link",name:"Frame link",tag:"a",href:adaptiveOrigin+"/target"}
  ];
  let nodes=499,snapshots=0;
+ // Playwright hands back the same DOM node for every locator of one control, so a pinned handle from observe
+ // still matches the element a later resolve finds. Keep one element per control to model that.
+ const handles=new Map();
  const makeFrame=(refs,children=[])=>({
    childFrames:()=>children,
    locator(selector){
@@ -833,7 +843,7 @@ function resolutionFixture(){
      })};
      const control=refs.find(entry=>selector==="aria-ref="+entry.ref);
      if(!control)return {count:async()=>0};
-     const element={
+     const element=handles.get(control)??handles.set(control,{
        evaluate:async(fn,args)=>fn({
          localName:control.tag,href:control.href,isConnected:true,
          matches:()=>control.credential===true,closest:()=>null,getAttribute:()=>null,
@@ -841,7 +851,7 @@ function resolutionFixture(){
        },args),
        ownerFrame:async()=>this,boundingBox:async()=>box,isEnabled:async()=>true,
        waitForElementState:async()=>{},dispose:async()=>{}
-     };
+     }).get(control);
      return {
        count:async()=>control.matches??1,isVisible:async()=>true,elementHandle:async()=>element,
        evaluate:async(fn,arg)=>typeof arg?.selector==="string"?element.evaluate(fn,arg):fn(element,arg),
@@ -1520,5 +1530,5 @@ test("generic navigation reports a committed redirect or query normalisation ins
  // An address with a path that the client did not ask for is not silently the requested page in ready().
  landing=origin+"/landing";
  await ui.navigate({surface:"page",path:"/"});
- assert.deepEqual(await ui.ready({target:{surface:"page",path:"/"},witnesses:[{role:"heading",name:"Results"}],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED"});
+ assert.deepEqual(await ui.ready({target:{surface:"page",path:"/"},witnesses:[{role:"heading",name:"Results"}],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED",data:{reason:"target_mismatch"}});
 });

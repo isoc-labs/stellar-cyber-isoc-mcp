@@ -41,7 +41,7 @@ const mainDocuments=new WeakMap();
 function mainDocument(page){
  let state=mainDocuments.get(page);
  if(!state){
-   state={loads:0,address:undefined,baselineLoads:undefined,restated:false};
+   state={loads:0,address:undefined,baselineLoads:undefined,restated:false,loaded:false};
    mainDocuments.set(page,state);
    page.on?.("response",response=>{
      try{
@@ -52,7 +52,8 @@ function mainDocument(page){
    page.on?.("framenavigated",frame=>{
      if(!frame||frame!==page.mainFrame?.()||typeof frame.url!=="function")return;
      const address=frame.url();
-     state.restated=state.address!==undefined&&address===state.address&&state.loads===state.baselineLoads;
+     state.loaded=state.baselineLoads!==undefined&&state.loads!==state.baselineLoads;
+     state.restated=state.address!==undefined&&address===state.address&&!state.loaded;
      state.address=address;state.baselineLoads=state.loads;
    });
  }
@@ -64,6 +65,9 @@ export function baselineMainDocument(page){
  const state=mainDocument(page),main=page.mainFrame?.();
  if(state.address===undefined&&typeof main?.url==="function"){state.address=main.url();state.baselineLoads=state.loads;}
 }
+
+export const loadedMainDocument=(page,frame)=>
+ !!frame&&frame===page.mainFrame?.()&&mainDocument(page).loaded;
 
 export const restatedMainDocument=(page,frame)=>{
  const state=mainDocument(page);

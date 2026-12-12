@@ -219,7 +219,7 @@ test("render readiness requires exact visible evidence on the same page",{timeou
    const busy=await check([heading]);
    assert.equal(busy.data.state,"PARTIAL","a busy region keeps the page from being ready");
    assert.equal(busy.data.busy_regions.length,1);
-   assert.deepEqual(await ui.ready({target:{surface:"page",path:"/cases/case-detail/case-2"},witnesses:[heading],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED"});
+   assert.deepEqual(await ui.ready({target:{surface:"page",path:"/cases/case-detail/case-2"},witnesses:[heading],wait_ms:0}),{status:"SURFACE_NOT_OBSERVED",data:{reason:"target_mismatch"}});
    await page.locator("main").evaluate(node=>{
      setTimeout(()=>{
        node.querySelector("[role=tab]").setAttribute("aria-selected","true");
@@ -749,9 +749,9 @@ test("T05 adaptive document and region text page across revision-checked offsets
    assert.match(offText,/Outside the appendix/u);
    await page.locator("h1").evaluate(node=>node.textContent="Edited");
    assert.deepEqual(await ui.observe({view:"content",revision:first.revision,offset:first.next_offset}),
-     {status:"STALE_REFERENCE"});
+     {status:"STALE_REFERENCE",data:{reason:"observation_changed"}});
    await page.reload();
-   assert.deepEqual(await ui.observe({view:"region",ref:appendix.ref,revision:compact.revision}),{status:"STALE_REFERENCE"});
+   assert.deepEqual(await ui.observe({view:"region",ref:appendix.ref,revision:compact.revision}),{status:"STALE_REFERENCE",data:{reason:"observation_changed"}});
    assert.notEqual((await ui.observe({view:"overview"})).data.document_epoch,overview.document_epoch);
  }finally{await browser.close();}
 });

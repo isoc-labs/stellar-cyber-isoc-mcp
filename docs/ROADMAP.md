@@ -7,6 +7,7 @@ Authority: the only execution order and exit conditions. Scope is PROJECT_CHARTE
 | Unit | Owner request | Work |
 |---|---|---|
 | C16 | 2026-12-12 | Apply member time zones and optional locales to new browser contexts. Report the context settings in captures and browser session status. |
+| C17 | 2026-12-12 | Address ChatGPT L3 findings for original link downloads, enlarged image observation, table rows, readiness and point diagnostics, and native hand-back. Verify Chromium fixtures in the integration tree and confirm on a fresh L3 candidate. |
 
 ## O-12 — Direct Native RDP replacement (owner decision 2026-12-12)
 

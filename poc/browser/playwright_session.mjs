@@ -333,6 +333,8 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
       /Build unavailable|Unsupported product build/u.test(text)?"proof_build":
       /Execution context was destroyed/u.test(text)?"proof_navigated":/not valid JSON|Unexpected (token|end of JSON)|Response too large/u.test(text)?"proof_parse":"proof_error";
   }
+  const settleNativeProof=candidate=>Promise.resolve()
+    .then(()=>candidate.waitForLoadState("networkidle",{timeout:3000})).catch(()=>{});
   // refuse, when given, is told which step said no, as a fixed word; it never sees a value.
   async function humanReady(candidate,refuse=()=>{}){
     if(phase!=="HUMAN"){refuse("not_human_phase");return false;}
@@ -392,12 +394,11 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
     status:verifyAI,compareVisibleIdentifier:markActivity(expected=>expected==null?verifyAI():unavailable())});
   const transfer=spool?createBrowserFileTransfer(artifacts,downloadResponses,spool,()=>phase==="AI"):null;
   transfer?.listen(context);
-  async function downloadBrowserOriginal(target,frame,stillCurrent,surface,timeout,checkSignIn){
+  async function downloadBrowserOriginal(target,frame,checkSource,surface,timeout,checkSignIn){
     const epoch=clientEpoch;
     const authorize=async()=>{
       if(epoch!==clientEpoch||(await verifyAI()).authenticated!==true)return {status:"AUTH_REQUIRED"};
-      if(!await stillCurrent())return {status:"STALE_REFERENCE"};
-      return checkSignIn();
+      return await checkSource()??checkSignIn();
     };
     const denial=await authorize();
     if(denial)return denial;
@@ -470,7 +471,18 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
           }
         }else{
           thrownAs="handback_identity_error";
-          const result=await auth.identity();
+          let result;
+          for(let attempt=1;attempt<=3;attempt++){
+            await settleNativeProof(candidate);
+            if(phase!=="VERIFYING")return decline("phase_changed");
+            try{
+              result=await auth.identity();
+              break;
+            }catch(error){
+              if(phase!=="VERIFYING")return decline("phase_changed");
+              if(attempt===3||proofFailureWord(error)!=="proof_navigated")throw error;
+            }
+          }
           if(phase!=="VERIFYING")return decline("phase_changed");
           if(!verifiedIdentity(result))return decline("identity_unverified");
           if(humanFingerprint!==null&&humanFingerprint!==result.binding)return decline("identity_changed");
@@ -530,11 +542,10 @@ export function bindPlaywrightSession({page,origin,account,generic=false,registe
     // A native page can still be navigating when the proof first runs (an application redirect after load), which destroys the
     // proof's execution context. The page settles before each proof, and a proof that failed only for that reason is made
     // again, at most three times; any other failure ends the restore at once. Each attempt is a whole proof of the account.
-    const settle=()=>Promise.resolve().then(()=>page.waitForLoadState("networkidle",{timeout:3000})).catch(()=>{});
     let ready=false;
     for(let attempt=1;attempt<=3;attempt++){
       restoreRefusal=null;
-      if(!generic)await settle();
+      if(!generic)await settleNativeProof(page);
       ready=await humanReady(page,reason=>{restoreRefusal=reason;});
       if(ready||restoreRefusal!=="proof_navigated")break;
     }

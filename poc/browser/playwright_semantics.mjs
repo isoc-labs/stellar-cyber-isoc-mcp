@@ -1,6 +1,6 @@
 import {createHash,randomUUID} from "node:crypto";
 import {extractContent,extractOverview,extractRows} from "./page_extract.mjs";
-import {baselineMainDocument,credentialFields,frameVersion,isolationUnavailable,protectedBrowserView,restatedMainDocument} from "./playwright_protected_view.mjs";
+import {baselineMainDocument,credentialFields,frameVersion,isolationUnavailable,loadedMainDocument,protectedBrowserView,restatedMainDocument} from "./playwright_protected_view.mjs";
 
 // ARIA strings are page data. Never forward Playwright refs, credential values,
 // URLs, raw markup, or frame identifiers. A pinned document ref is private.
@@ -124,8 +124,9 @@ function changes(previous,next){
  return {start,delete_count:before.length-start-end,items:next.slice(start,next.length-end)};
 }
 
-const stale=()=>({status:"STALE_REFERENCE"});
-const stalePoint=()=>({status:"STALE_REFERENCE",data:{hint:"Reobserve the page and use a fresh viewport capture or preview."}});
+export const staleReference=(reason="element_changed")=>({status:"STALE_REFERENCE",data:{reason}});
+const stale=()=>staleReference("observation_changed");
+const stalePoint=(reason="point_target_changed")=>({status:"STALE_REFERENCE",data:{reason,hint:"Reobserve the page and use a fresh viewport capture or preview."}});
 const pointBinding=()=>({
  viewport:{width:innerWidth,height:innerHeight},dpr:devicePixelRatio,
  scroll:{x:scrollX,y:scrollY},documentId:performance.timeOrigin
@@ -251,6 +252,22 @@ function viewportControlSelectors(_root,{selector,credentials,scanLimit,targetLi
  }
  return selectors;
 }
+// Chromium's generated image page need not have an HTML accessibility snapshot.
+function enlargedImages(selector){
+ const imageDocument=document.contentType.startsWith("image/");
+ const visible=node=>!node.closest(selector+', [hidden], [inert], [aria-hidden="true"]')&&
+   node.checkVisibility({visibilityProperty:true})&&node.getBoundingClientRect().width>0;
+ const images=[];
+ for(const image of document.images){
+   const modal=image.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], dialog:modal');
+   if(!imageDocument&&!modal||!visible(image))continue;
+   images.push({kind:imageDocument?"image_document":"modal",
+     alt:image.getAttribute("alt"),title:image.getAttribute("title"),
+     width:image.naturalWidth,height:image.naturalHeight});
+   if(images.length===8)break;
+ }
+ return images;
+}
 const domNodeCount=()=>document.querySelectorAll("*").length;
 const browserDiagnostics=new WeakMap();
 export function browserDiagnosticsFor(page){
@@ -265,10 +282,11 @@ export function recordBrowserDiagnostic(page,event){
 
 function fastElementIdentity(element,{selector,generic,link=false}){
  for(let node=element;node;node=node.assignedSlot??node.parentElement??node.getRootNode().host){
-   if(node.matches(selector)||node.getAttribute("aria-hidden")==="true"||node.hasAttribute("hidden"))return null;
+   if(node.matches(selector)||node.getAttribute("aria-hidden")==="true"||node.hasAttribute("hidden")||link&&node.hasAttribute("inert"))return null;
  }
  if(!element.isConnected)return null;
- return {tag:element.localName,...(link?{href:element.href}:{}),
+ if(link&&element.getAttribute("role")&&!element.getAttribute("role").split(/\s+/u).includes("link"))return null;
+ return {tag:element.localName,...(link?{href:element.href,documentId:performance.timeOrigin}:{}),
    ...(generic?{
      attributes:["role","aria-label","aria-labelledby","title","tabindex","contenteditable","type","href"]
        .map(name=>name==="href"?element.hasAttribute(name):element.getAttribute(name)),
@@ -281,7 +299,7 @@ const sameMutation=(left,right)=>left&&right&&left.origin===right.origin&&left.c
 
 const detailArgs=(unnamed,generic,mixed)=>({selector:credentialFields,hint:unnamed&&!generic,generic,mixed,limit:caps.visited,depth:caps.depth});
 const fieldArgs=candidate=>({...controlValueOptions,candidate});
-const identityArgs=generic=>({selector:credentialFields,generic});
+const identityArgs=(generic,link=false)=>({selector:credentialFields,generic,link});
 
 // The projection reads every candidate node through its own selector resolution, one at a time; on a page with a few
 // hundred controls those independent reads, not the accessibility snapshot, are most of the observe time. The reads
@@ -345,8 +363,8 @@ export function createSemanticObserver(page,fileTransfer=false,
  const configuredMode=resolveMode;
  let active=null,epoch=0,documentToken=null,contentPage=null,rowPage=null,lastCause=null;
  function release(state){
-   for(const {handle,pinned} of (state?.pendingRefs??state?.refs)?.values()??[])
-     if(handle??pinned)void (handle??pinned).dispose().catch(()=>{});
+   for(const {handle,pinned,downloadPin} of (state?.pendingRefs??state?.refs)?.values()??[])
+     if(handle??pinned??downloadPin)void (handle??pinned??downloadPin).dispose().catch(()=>{});
  }
  function invalidate(){
    epoch++;
@@ -360,11 +378,15 @@ export function createSemanticObserver(page,fileTransfer=false,
  frameVersion(page,main);
  // A main-frame event that neither loaded a document nor changed the address (a History API call that
  // restates the current address, which single-page applications make routinely) leaves every control as it
- // was, so it does not invalidate. A document load, a reload and any address change still do.
+ // was, so it does not invalidate. Other events invalidate normal references immediately. Keep the old projection
+ // until the next observation so a download can prove its pinned main-frame anchor survived an address change.
  const frameChanged=frame=>{
    if(!frame||frame===main){
      if(restatedMainDocument(page,frame))return;
-     invalidate();
+     if(loadedMainDocument(page,frame)){invalidate();return;}
+     epoch++;
+     lastCause="document_changed";
+     documentToken=contentPage=rowPage=null;
    }
  };
  for(const event of ["framenavigated","frameattached","framedetached"])page.on?.(event,frameChanged);
@@ -599,7 +621,7 @@ export function createSemanticObserver(page,fileTransfer=false,
          ...(field?.value!=null?{value:clean(field.value)}:{}),...(enabled?{}:{disabled:true}),ref});
        refs.set(ref,{ref:"t"+index,frame:entry.frame,path:entry.path,version:entry.version,role,nameDigest:digest(name),
          link:role==="link"?linkDigest(identity.href):null,clickable:false,name:shownName,identity:{tag:identity.tag},
-         pinned:handle,locator:one,expectedName:name});
+         pinned:handle,locator:one,expectedName:name,documentId:identity.documentId});
        retained=true;
      }finally{if(handle&&!retained)void handle.dispose().catch(()=>{});}
    }
@@ -641,6 +663,11 @@ export function createSemanticObserver(page,fileTransfer=false,
      .map(([ref,value])=>[refKey(value.ref,value.path),{...value,opaque:ref}]):[]);
    const current=()=>epoch===documentEpoch&&sameScope(scope(),observed);
    const counts={dom_nodes:await page.evaluate(domNodeCount),credential_fields:count};
+   const images=count===0?await page.evaluate(enlargedImages,credentialFields).catch(()=>[]):[];
+   const imageData=Array.isArray(images)&&images.length?{images:images.map(image=>({...image,
+     alt:clean(image.alt??""),title:clean(image.title??"")}))}:{};
+   const imageItems=(imageData.images??[]).map(image=>({role:"img",depth:0,
+     ...(image.alt||image.title?{name:image.alt||image.title}:{}),...image}));
    let snapshotMs=0;
    const fallback=async reason=>{
      recordBrowserDiagnostic(page,{snapshot_ms:snapshotMs});
@@ -648,14 +675,14 @@ export function createSemanticObserver(page,fileTransfer=false,
      const after=await protectedView();
      if(after.denial)return after.denial;
      if(!current())return {status:"SURFACE_NOT_OBSERVED"};
-     if(!stableIsolation(isolation,after))return isolationUnavailable();
+     if(!stableIsolation(isolation,after)||imageItems.length&&after.count)return isolationUnavailable();
      if(current()&&sameBinding)
        active={revision,observed,documentEpoch,refs:new Map(),view,binding,pointFrames,expires:Date.now()+caps.ttlMs};
-     return {status:"OK",data:{...observed,revision,view,items:[],truncated:true,reason,counts,
+     return {status:"OK",data:{...observed,revision,view,...imageData,items:imageItems,truncated:true,reason,counts,
        credential_fields:count,next_cursor:null,hint:viewportScoped?interactiveHint:adaptiveHint,snapshot_ms:snapshotMs,
        ...(since===undefined?{}:{format:"full"})}};
    };
-   const dense=counts&&counts.dom_nodes>denseNodeThreshold;
+   const dense=counts.dom_nodes>denseNodeThreshold;
    if(dense&&!viewportScoped)return fallback("dense_page");
    const depthLimit=paged?24:caps.depth;
    const visitLimit=paged?6000:caps.visited;
@@ -677,7 +704,7 @@ export function createSemanticObserver(page,fileTransfer=false,
      }else tree=await page.ariaSnapshotJSON({mode:"ai",boxes:true,depth:depthLimit,
        timeout:snapshotBudgetMs});
    }catch(error){
-     if(error?.name!=="TimeoutError")throw error;
+     if(error?.name!=="TimeoutError"&&!imageItems.length)throw error;
      snapshotMs=Math.ceil(performance.now()-started);
      return fallback("snapshot_budget");
    }
@@ -685,7 +712,7 @@ export function createSemanticObserver(page,fileTransfer=false,
    if(snapshotMs>snapshotBudgetMs)return fallback("snapshot_budget");
    if(view==="compact")projectionStarted=performance.now();
    recordBrowserDiagnostic(page,{snapshot_ms:snapshotMs});
-   if(!dense&&!Array.isArray(tree))return {status:"BROWSER_UNAVAILABLE"};
+   if(!dense&&(!Array.isArray(tree)||!tree.length&&imageItems.length))return fallback("snapshot_unavailable");
    if(!current())return {status:"SURFACE_NOT_OBSERVED"};
    const items=[],refs=new Map(),seen=new Set(),generics=[];
    let visited=0,total=0,truncated=Boolean(dense),reason=dense?"viewport_scope":"projection_limit";
@@ -772,7 +799,7 @@ export function createSemanticObserver(page,fileTransfer=false,
          if(generic||unnamed||boxes.length)
            jobs.push({node,kind:"detail",run:()=>directRead(locator,readProjection,detailArgs(unnamed,generic,boxes.length>0))});
          if(form)jobs.push({node,kind:"field",run:()=>directRead(locator,readControl,fieldArgs(rawName))});
-         if(eligible&&configuredMode!=="snapshot")
+         if(eligible&&role!=="link"&&configuredMode!=="snapshot")
            jobs.push({node,kind:"identity",run:()=>directRead(locator,fastElementIdentity,identityArgs(generic))});
        }
        if(!form)collectReads(node.children,entry,jobs,budget);
@@ -830,11 +857,12 @@ export function createSemanticObserver(page,fileTransfer=false,
            // The reference alone finds the element at a fixed cost; intersecting it with the control's selector costs more
            // the larger the document is. The element found is then checked against that selector, so it is still the control
            // the snapshot was taken of and not one of its descendants.
-           const handle=viewportLocator&&locator?await resolveControl(locator,viewportSelector):null;
+           const handle=viewportLocator&&locator?await resolveControl(locator,viewportSelector):
+             candidate&&role==="link"?await locator.elementHandle({timeout:projectionTimeout()}).catch(()=>null):null;
            let retained=false;
            let budgetCut=false;
            const readOnce=async(fn,arg,kind)=>{
-             if(!viewportLocator){
+             if(!handle&&!viewportLocator){
                const early=ahead?.take(node,kind);
                if(early)return await early;
                return await directRead(locator,fn,arg);
@@ -874,18 +902,21 @@ export function createSemanticObserver(page,fileTransfer=false,
            let selected=null;
            if(candidate&&(!generic||detail)){
              const prior=priorRefs.get(key);
-             const link=role==="link"?linkDigest(node.url):null;
+             const snapshotLink=role==="link"?linkDigest(node.url):null;
              const nameDigest=digest(rawName);
+             if(!actionable)item.capture_only=true;
+             const identity=(dense||configuredMode!=="snapshot"||role==="link")?
+               await read(fastElementIdentity,identityArgs(generic,role==="link"),"identity"):null;
+             const link=role==="link"?linkDigest(identity?.href):null;
              item.ref=prior?.frame===frame&&prior.role===role&&prior.nameDigest===nameDigest&&prior.link===link?
                prior.opaque:randomUUID();
-             if(!actionable)item.capture_only=true;
-             const identity=(dense||configuredMode!=="snapshot")?
-               await read(fastElementIdentity,identityArgs(generic),"identity"):null;
              if(budgetCut){cut();return;}
              const pinned=viewportLocator&&identity?handle:null;
              if(viewportLocator&&!pinned)continue;
-             if(pinned)retained=true;
-             selected={ref,frame,path,version:entry.version,role,nameDigest,link,clickable:generic,name,identity,
+             const downloadPin=role==="link"&&link!==null?handle:null;
+             if(pinned||downloadPin)retained=true;
+             selected={ref,frame,path,version:entry.version,role,nameDigest,link,snapshotLink,downloadPin,
+               documentId:identity?.documentId,clickable:generic,name,identity,
                ...(pinned?{pinned,locator:viewportLocator}:{}),
                ...(identity&&safeRaw?{expectedName:rawName}:{}),
                ...(identity&&generic?{textDigest:digest(text)}:{})};
@@ -952,6 +983,8 @@ export function createSemanticObserver(page,fileTransfer=false,
      });
      while(next<anchored.length)items.push(anchored[next++].item);
    }
+   if(imageItems.length&&!items.some(item=>item.role==="img"))
+     for(const image of imageItems)append(image);
    const discard=result=>{
      release({refs});
      return result;
@@ -982,7 +1015,7 @@ export function createSemanticObserver(page,fileTransfer=false,
      const after=await protectedView();
      if(after.denial)return discard(after.denial);
      if(!current())return discard({status:"SURFACE_NOT_OBSERVED"});
-     if(!stableIsolation(isolation,after))return discard(isolationUnavailable());
+     if(!stableIsolation(isolation,after)||imageItems.length&&after.count)return discard(isolationUnavailable());
      // A credential-free frame can disappear or change while projecting.
      // Retain only items backed by the same document in both scans. Frame
      // paths in the response describe the original projection.
@@ -992,7 +1025,8 @@ export function createSemanticObserver(page,fileTransfer=false,
        const entry=itemEntries.get(item);
        if(entry&&!sameEntry(entry,verified.get(entry.frame))){
          const selected=refs.get(item.ref);
-         if(selected?.pinned)void selected.pinned.dispose().catch(()=>{});
+         const handle=selected?.pinned??selected?.downloadPin;
+         if(handle)void handle.dispose().catch(()=>{});
          refs.delete(item.ref);
          itemEntries.delete(item);
          truncated=true;
@@ -1015,7 +1049,7 @@ export function createSemanticObserver(page,fileTransfer=false,
        ...(truncated?{reason:"projection_limit",hint:adaptiveHint}:{})});
    }
    active=state;
-   const data={...observed,revision,view,...pageData,credential_fields:count,
+   const data={...observed,revision,view,...pageData,...imageData,credential_fields:count,
      snapshot_ms:snapshotMs};
    if(comparable){
      const {items:visible,...metadata}=data;
@@ -1056,7 +1090,7 @@ export function createSemanticObserver(page,fileTransfer=false,
    const sameElement=async()=>{
      if(!valid()||await locator.count()!==1||!await locator.isVisible())return false;
      const matches=await locator.evaluate((node,{pinned,target})=>node===target&&(!pinned||node===pinned),
-       {pinned:selected.pinned,target:element},{timeout:caps.timeout});
+       {pinned:selected.pinned??selected.downloadPin,target:element},{timeout:caps.timeout});
      if(!matches)return false;
      const identity=await element.evaluate(fastElementIdentity,{
        selector:credentialFields,generic:selected.clickable,link:selected.role==="link"
@@ -1089,7 +1123,7 @@ export function createSemanticObserver(page,fileTransfer=false,
    return null;
  }
 
- async function resolveCurrent({revision,ref},scope,useElement,selectMode){
+ async function resolveCurrent({revision,ref,kind},scope,useElement,selectMode){
    const current=active,before=scope();
    const selected=current?.refs.get(ref);
    const valid=()=>active===current&&selectionCurrent(selected)&&current?.revision===revision&&Date.now()<current.expires&&
@@ -1104,6 +1138,48 @@ export function createSemanticObserver(page,fileTransfer=false,
    const staleNow=()=>({status:"STALE_REFERENCE",data:{reason:staleReason()}});
    const isolation=await protectedView();
    if(isolation.denial)return isolation.denial;
+   if(kind==="download"&&selected?.role==="link"&&useElement){
+     const element=selected.downloadPin??selected.pinned;
+     const frame=selected.frame;
+     const bound=()=>active===current&&current.revision===revision&&Date.now()<current.expires&&
+       sameScope(scope(),current.observed)&&sameScope(before,current.observed)&&
+       (frame===main||epoch===current.documentEpoch&&selectionCurrent(selected));
+     if(!bound())return staleNow();
+     if(!element)return staleReference("element_gone");
+     if(!isolation.entries.some(entry=>entry.frame===frame))return staleReference("frame_changed");
+     const matchesLink=href=>selected.link!==null&&linkDigest(href)===selected.link;
+     const check=async()=>{
+       if(!bound())return staleReason();
+       const identity=await element.evaluate(fastElementIdentity,identityArgs(false,true)).catch(()=>null);
+       if(!bound())return staleReason();
+       if(!identity){
+         const document=frame===main?await readBinding():null;
+         return (document?document.documentId!==selected.documentId:epoch!==current.documentEpoch)?
+           "document_changed":"element_gone";
+       }
+       if(identity.tag!=="a"||!await element.isVisible().catch(()=>false))return "element_gone";
+       if(identity.documentId!==selected.documentId||frame===main&&epoch!==current.documentEpoch&&
+          (await readBinding())?.documentId!==selected.documentId)return "document_changed";
+       if(!matchesLink(identity.href))return "link_changed";
+       return null;
+     };
+     const reason=await check();
+     if(reason)return staleReference(reason);
+     const box=geometry(await element.boundingBox({timeout:caps.timeout}).catch(()=>null));
+     if(!box)return staleReference("element_gone");
+     const checkLink=async()=>{
+       const proof=await protectedView();
+       if(proof.denial)return proof.denial;
+       if(!proof.entries.some(entry=>entry.frame===frame))return staleReference("frame_changed");
+       const changed=await check();
+       if(changed||!bound())return staleReference(changed??staleReason());
+       return await element.isEnabled().catch(()=>false)?null:{status:"FILE_TRANSFER_UNAVAILABLE"};
+     };
+     const denial=await checkLink();
+     if(denial)return denial;
+     return useElement({data:{...before,ref,role:"link",box,enabled:await element.isEnabled()},
+       element,frame,checkLink,matchesLink});
+   }
    if(!valid()||!selected)return staleNow();
    if(selected.handle){
      const element=selected.handle;
@@ -1176,7 +1252,7 @@ export function createSemanticObserver(page,fileTransfer=false,
      const expectedFrame=frame===selected.frame&&verified.entries.some(entry=>
        entry.frame===frame);
      if(!expectedFrame||node.role!==selected.role||digest(node.name??"")!==selected.nameDigest||
-        (node.role==="link"&&linkDigest(node.url)!==selected.link)||!await stillCurrent())return staleNow();
+        (node.role==="link"&&linkDigest(node.url)!==selected.snapshotLink)||!await stillCurrent())return staleNow();
      // ARIA child boxes use the frame viewport. ElementHandle returns coordinates in the main viewport.
      const box=selected.path.length?await element.boundingBox({timeout:caps.timeout}):node.box;
      if(!plain(box)||!["x","y","width","height"].every(key=>Number.isFinite(box[key]))||box.width<=0||box.height<=0||
@@ -1203,7 +1279,10 @@ export function createSemanticObserver(page,fileTransfer=false,
    const valid=()=>active===state&&live(state,scope)&&state.revision===revision;
    const binding=state?.binding;
    const current=async()=>valid()&&!!binding?.viewport&&sameScope(binding,await readBinding())&&valid();
-   if(!await current())return stalePoint();
+   if(!valid())return stalePoint(!state?(lastCause??"not_observed"):
+     state.revision!==revision?"superseded":Date.now()>=state.expires?"expired":
+     state.documentEpoch!==epoch?"document_changed":"scope_changed");
+   if(!await current())return stalePoint("viewport_changed");
    const source={x,y},points=to?[source,to]:[source];
    if(points.some(point=>!coversPoint({x:0,y:0,...binding.viewport},point)))return {status:"INVALID_INPUT"};
    const handles=[];

@@ -244,11 +244,11 @@ test("per-call cost diagnostics: session and token steps carry a duration, a tok
  assert.doesNotMatch(JSON.stringify(lines),/fixture-secret/u);
 });
 
-test("tool outcome diagnostics keep only a client label, a tool name, a status code and a duration",()=>{
+test("tool outcome diagnostics keep only a client label, a tool name, a status code, a duration and an allowlisted reason",()=>{
  const lines=[];const log=diagnosticLogger(line=>lines.push(JSON.parse(line)));
  const secrets={url:"https://fixture-secret.invalid/x",text:"fixture-secret",owner:"fixture-owner"};
- log({kind:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",ms:42,...secrets});
- log({kind:"mcp_call",tool:"site_list",status:"OK",ms:3,...secrets});
+ log({kind:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",reason:"link_changed",ms:42,...secrets});
+ log({kind:"mcp_call",tool:"site_list",status:"OK",reason:"fixture-secret",ms:3,...secrets});
  log({kind:"mcp_call",client:"Bad Client!",tool:"browser_observe",status:"OK",ms:1});
  log({kind:"mcp_call",client:"x".repeat(33),tool:"browser_observe",status:"OK"});
  log({kind:"mcp_call",tool:"Bad Tool",status:"OK",ms:1});
@@ -257,7 +257,7 @@ test("tool outcome diagnostics keep only a client label, a tool name, a status c
  log({kind:"mcp_tools",client:"openai-mcp",digest:"0123456789abcdef",tools:[{name:"browser_observe",digest:"0123456789"}]});
  log({kind:"mcp_tools",client:"Bad Client!",digest:"0123456789abcdef",tools:[]});
  assert.deepEqual(lines,[
-   {event:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",ms:42},
+   {event:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",reason:"link_changed",ms:42},
    {event:"mcp_call",tool:"site_list",status:"OK",ms:3},
    {event:"mcp_call",tool:"browser_observe",status:"OK",ms:1},
    {event:"mcp_call",tool:"browser_observe",status:"OK"},

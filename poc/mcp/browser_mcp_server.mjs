@@ -1,3 +1,4 @@
+import {browserOutcomeReason} from "./browser_outcome_reason.mjs";
 import {lstat,readdir} from "node:fs/promises";
 import {join} from "node:path";
 import {createSessionStateStore} from "../browser/session_state.mjs";
@@ -341,8 +342,9 @@ export function createBrowserMcpServer(proof,{name="isoc-native-session-poc",log
          }
        }catch{result={status:"BROWSER_UNAVAILABLE"};}
      }
+     const reason=browserOutcomeReason(browserTool.name,result.status,result.data?.reason);
      try{onAudit({request_id:randomUUID(),timestamp:new Date().toISOString(),tool:browserTool.name,operation:null,
-       status:result.status,elapsed_ms:Math.max(0,Date.now()-started)});}catch{}
+       status:result.status,...(reason?{reason}:{}),elapsed_ms:Math.max(0,Date.now()-started)});}catch{}
      if(browserTool.operation==="preview"&&result.status==="OK"){
        const {image,data}=result;
        if(!Buffer.isBuffer(image)||image.length<4||image.length>512*1024||image.readUInt16BE(0)!==0xffd8||

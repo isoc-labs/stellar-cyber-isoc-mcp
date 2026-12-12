@@ -474,7 +474,7 @@ test("a restore whose page was still navigating settles and proves again, a boun
  const twice=await run(2);
  assert.equal(twice.ok,true,"a page that stopped navigating is proved and accepted");
  assert.equal(twice.reason,null);
- assert.deepEqual(twice.order,["settle","proof","settle","proof","settle","proof"],"the page settles before every proof");
+ assert.deepEqual(twice.order,["settle","proof","settle","proof","settle","proof","settle"],"the page settles before every proof");
  const always=await run(99);
  assert.equal(always.ok,false);
  assert.equal(always.reason,"proof_navigated");
@@ -784,4 +784,29 @@ for(const signal of ["login navigation","navigation 401"])test(`session cookies 
  }else page.emit("response",{status:()=>401,url:()=>origin+"/private",request:nav});
  await binding.dispose();
  assert.deepEqual(ends,["UPSTREAM_SIGNED_OUT"]);
+});
+
+test("native hand-back settles and retries only a navigation-disrupted identity proof",async()=>{
+ const good={authenticated:true,current_user_read:true,identity_match:true,binding:fingerprint};
+ for(const [message,failures,attempts,accepted] of [
+  ["Execution context was destroyed",1,2,true],
+  ["Execution context was destroyed",3,3,false],
+  ["Invalid response type",1,1,false]
+ ]){
+  const order=[];
+  let proofs=0;
+  const {binding,page}=fixture({createAdapter:null,createSessionAuth:()=>({
+   identity:async()=>{
+    order.push("proof");
+    if(++proofs<=failures)throw Error(message);
+    return good;
+   },
+   logout:async()=>({})
+  })});
+  page.waitForLoadState=async state=>{assert.equal(state,"networkidle");order.push("settle");};
+  try{
+   assert.equal(await binding.returnControl(),accepted);
+   assert.deepEqual(order,Array.from({length:attempts},()=>["settle","proof"]).flat());
+  }finally{await binding.dispose();}
+ }
 });

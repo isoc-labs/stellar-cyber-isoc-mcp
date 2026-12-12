@@ -135,7 +135,7 @@ export function createBrowserFileTransfer(artifacts,responses,spool,canReceive){
      selected=await artifacts.attachments(ids);
      if(selected.status!=="OK")return selected;
      const payload=selected.files.map(file=>file.payload);
-     if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+     if(!await stillCurrent())return {status:"STALE_REFERENCE",data:{reason:"upload_target_changed"}};
      const deadline=started+uploadAttachmentBudget(activeUploads,reservationEnd-started);
      const remaining=()=>{
        const ms=Math.ceil(deadline-performance.now());
@@ -162,7 +162,7 @@ export function createBrowserFileTransfer(artifacts,responses,spool,canReceive){
        }
        if(!chooser)return {status:"UPLOAD_TARGET_UNSUPPORTED"};
        input=chooser.element();
-       if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+       if(!await stillCurrent())return {status:"STALE_REFERENCE",data:{reason:"upload_target_changed"}};
        const directory=await input.evaluate(node=>node.webkitdirectory);
        if(directory)return {status:"UPLOAD_TARGET_UNSUPPORTED"};
        if(ids.length>1&&!chooser.isMultiple())return {status:"UPLOAD_MULTIPLE_UNSUPPORTED"};

@@ -54,12 +54,12 @@ test("the tool list and each tool outcome are labelled with the asking client",a
    await initialize({name:"openai-mcp",version:"1.0.0"});
    options().onToolsListed({digest:"0123456789abcdef",tools:[]});
    const event={request_id:"r",timestamp:"2026-12-09T00:00:00Z",tool:"browser_act_ref",operation:null,
-     status:"STALE_REFERENCE",elapsed_ms:42,site_id:"s"};
+     status:"STALE_REFERENCE",reason:"link_changed",elapsed_ms:42,site_id:"s"};
    options().onAudit(event);
    assert.deepEqual(audited,[event],"the existing audit sink still receives the whole event");
    assert.equal(events.find(item=>item.kind==="mcp_tools").client,"openai-mcp");
    assert.deepEqual(events.find(item=>item.kind==="mcp_call"),
-     {kind:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",ms:42});
+     {kind:"mcp_call",client:"openai-mcp",tool:"browser_act_ref",status:"STALE_REFERENCE",reason:"link_changed",ms:42});
  }finally{await h.close();}
 });
 

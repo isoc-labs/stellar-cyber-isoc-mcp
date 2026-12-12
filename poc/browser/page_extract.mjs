@@ -47,7 +47,7 @@ function pageOverview([skip,credentials]){
   landmarks:landmarks.slice(0,20).map(element=>({role:element.getAttribute("role")||element.tagName.toLowerCase(),label:(element.getAttribute("aria-label")||"").slice(0,80)||undefined})),
   counts:{
    interactive:count("a[href],button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=link],[role=tab],[role=menuitem],[role=checkbox],[role=switch],[role=combobox],[role=textbox]"),
-   tables:count("table,[role=table],[role=grid],[role=treegrid]"),
+   tables:count("table,[role=table],[role=grid],[role=treegrid],.ag-root"),
    frames:document.querySelectorAll("iframe,frame").length,
    canvases:count("canvas"),
    svg:count("svg"),
@@ -131,63 +131,111 @@ function pageContent(root,[skip]){
  return {text:out.join("\n"),links,links_truncated:anchors.length>200};
 }
 
-function pageRows([skip,credentials,{index,start,count}]){
+function pageRows([skip,{index,start,count}]){
+ const tableSelector="table,[role=table],[role=grid],[role=treegrid],.ag-root";
+ const rowSelector="tr,[role=row],.ag-row,.ag-header-row";
+ const cellSelector="th,td,[role=cell],[role=gridcell],[role=columnheader],[role=rowheader],.ag-header-cell,.ag-cell";
+ const controls='button,input,textarea,select,[role=button],[role=menu],[role=menuitem],[role=menuitemcheckbox],'+
+  '[role=menuitemradio],[role=checkbox],[role=radio],[role=switch],[role=combobox]';
+ const excluded=skip+","+controls+",[inert],[data-secret]";
+ const displayed=new WeakMap();
  const visible=element=>{
+  if(!element)return true;
+  if(displayed.has(element))return displayed.get(element);
   const style=getComputedStyle(element);
-  return style.display!=="none"&&style.visibility!=="hidden";
+  const shown=style.display!=="none"&&style.visibility!=="hidden"&&style.visibility!=="collapse"&&
+   visible(element.parentElement);
+  displayed.set(element,shown);
+  return shown;
  };
- const tables=[...document.querySelectorAll("table,[role=table],[role=grid],[role=treegrid]")].filter(visible);
+ const eligible=(node,omit=excluded)=>!node.closest(omit)&&visible(node);
+ const tables=[...document.querySelectorAll(tableSelector)].filter(table=>eligible(table,skip));
  const table=tables[index];
  if(!table)return {status:"NOT_FOUND",tables:tables.length};
- const clean=element=>{
-  if(element.closest(skip)||!visible(element))return "";
+ const normalized=text=>(text??"").replace(/\s+/gu," ").trim().slice(0,300);
+ const textOf=(element,reference=false)=>{
+  if(!reference&&!eligible(element))return "";
   const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT);
   let text="";
   for(let node=walker.nextNode();node;node=walker.nextNode()){
-   if(!node.parentElement.closest(skip)&&visible(node.parentElement))text+=node.nodeValue;
+   const parent=node.parentElement;
+   // Explicitly referenced accessible text can be visually hidden, but must obey the same
+   // sensitive-node and action-control exclusions.
+   if(reference?!parent.closest(excluded):eligible(parent))text+=node.nodeValue;
   }
-  return text.replace(/\s+/gu," ").trim().slice(0,300);
+  return normalized(text);
  };
- // A cell that shows no text but carries an accessible name (an icon with a label, a title or an image alternative text)
- // is reported by that name. Nothing is inferred from an icon's shape or colour: no name, no value.
- const accessibleName=element=>{
-  if(element.closest(skip)||!visible(element))return "";
-  const names=[];
-  const add=value=>{const text=(value??"").replace(/\s+/gu," ").trim();if(text&&!names.includes(text))names.push(text);};
+ const cellText=element=>{
+  if(!eligible(element))return "";
+  const text=textOf(element);
+  if(text)return text;
+  const names=new Set();
+  const add=value=>{const name=normalized(value);if(name)names.add(name);};
   const named=node=>{
-   if(node!==element&&(node.closest(skip)||!visible(node)))return;
+   if(!eligible(node))return;
+   for(const attribute of ["aria-labelledby","aria-describedby"]){
+    for(const id of (node.getAttribute(attribute)??"").split(/\s+/u).filter(Boolean)){
+     const target=document.getElementById(id);
+     if(target)add(textOf(target,true));
+    }
+   }
    add(node.getAttribute("aria-label"));
-   const by=node.getAttribute("aria-labelledby");
-   if(by)for(const id of by.split(/\s+/u).filter(Boolean))add(document.getElementById(id)?.textContent);
-   if(!names.length||node!==element){add(node.getAttribute("title"));if(node.localName==="img"||node.localName==="area"||node.getAttribute("role")==="img")add(node.getAttribute("alt"));}
+   add(node.getAttribute("title"));
+   if(node.matches("img,area,[role=img]"))add(node.getAttribute("alt"));
    if(node.localName==="svg")add(node.querySelector(":scope > title")?.textContent);
   };
   named(element);
-  for(const node of element.querySelectorAll("[aria-label],[aria-labelledby],[title],img[alt],svg"))named(node);
-  return names.join(", ").slice(0,300);
+  for(const node of element.querySelectorAll("[aria-label],[aria-labelledby],[aria-describedby],[title],img[alt],svg"))named(node);
+  return normalized([...names].join(", "));
  };
- const cellText=element=>clean(element)||accessibleName(element);
- const cellsOf=row=>[...row.querySelectorAll(":scope > th,:scope > td,:scope > [role=cell],:scope > [role=gridcell],:scope > [role=columnheader],:scope > [role=rowheader]")]
-  .map(cellText);
- const rowElements=[...table.querySelectorAll("tr,[role=row]")].filter(row=>row.closest("table,[role=table],[role=grid],[role=treegrid]")===table&&visible(row));
- // The header is what the markup declares: a row of column headers (th that does not head a row, or role=columnheader), or
- // else the first row of a thead. A body row whose first cell is a row header (th scope=row) is data, and a table that
- // declares no header has none: its first row stays a data row.
- const isColumnHeader=cell=>cell.matches("[role=columnheader]")||cell.localName==="th"&&cell.getAttribute("scope")!=="row"&&cell.getAttribute("role")!=="rowheader";
- const head=rowElements.find(row=>[...row.children].some(isColumnHeader))??rowElements.find(row=>row.parentElement?.localName==="thead");
- const body=rowElements.filter(row=>row!==head);
+ const owns=node=>node.closest(tableSelector)===table;
+ const cellsOf=row=>[...row.querySelectorAll(cellSelector)].filter(cell=>owns(cell)&&
+  cell.closest(rowSelector)===row&&cell.parentElement.closest(cellSelector)?.closest(rowSelector)!==row);
+ const rowElements=[...table.querySelectorAll(rowSelector)].filter(row=>owns(row)&&eligible(row,skip));
+ const rows=rowElements.map(row=>({row,cells:cellsOf(row)}));
+ const isColumnHeader=cell=>cell.matches("[role=columnheader],.ag-header-cell")||
+  cell.localName==="th"&&cell.getAttribute("scope")!=="row"&&cell.getAttribute("role")!=="rowheader";
+ const isHeader=({row,cells})=>!!row.closest("thead")||row.matches(".ag-header-row")||
+  cells.some(cell=>cell.matches("[role=columnheader],.ag-header-cell"))||
+  cells.length>0&&cells.every(isColumnHeader);
+ const headers=rows.filter(isHeader);
+ const head=headers.find(({cells})=>cells.some(isColumnHeader))??headers[0];
+ const columns=head?.cells.map(cellText)??[];
+ const columnIds=new Map(),columnIndexes=new Map();
+ for(const [index,cell] of (head?.cells??[]).entries()){
+  if(cell.hasAttribute("col-id"))columnIds.set(cell.getAttribute("col-id"),index);
+  if(cell.hasAttribute("aria-colindex"))columnIndexes.set(cell.getAttribute("aria-colindex"),index);
+ }
+ const values=cells=>{
+  if(!columns.length)return cells.map(cellText);
+  const mapped=Array(columns.length).fill("");
+  for(const [index,cell] of cells.entries()){
+   const column=columnIds.get(cell.getAttribute("col-id"))??columnIndexes.get(cell.getAttribute("aria-colindex"))??index;
+   mapped[column]=cellText(cell);
+  }
+  return mapped;
+ };
  const declared=Number(table.getAttribute("aria-rowcount"));
+ const repeatedHeader=cells=>columns.some(Boolean)&&cells.length===columns.length&&
+  cells.every((value,index)=>value===columns[index]);
+ const body=[];
+ for(const row of rows){
+  if(isHeader(row))continue;
+  const cells=values(row.cells);
+  if(!cells.some(Boolean)||declared>0&&repeatedHeader(cells))continue;
+  body.push(cells);
+ }
  const total=body.length;
- const slice=body.slice(start,start+count).map((row,offset)=>({row_index:start+offset,cells:cellsOf(row)}));
+ const slice=body.slice(start,start+count).map((cells,offset)=>({row_index:start+offset,cells}));
+ const declaredData=declared>0?Math.max(0,declared-(head?1:0)):0;
+ const virtualized=declared>rows.length;
  return {
   status:"OK",
   table_index:index,tables:tables.length,
-  caption:clean(table.querySelector("caption")??document.createElement("i")).slice(0,200)||undefined,
-  columns:head?cellsOf(head):[],
-  rows:slice,
-  rendered_rows:total,
-  total_rows:Number.isFinite(declared)&&declared>0?Math.max(declared-(head?1:0),total):total,
-  virtualized:Number.isFinite(declared)&&declared>total+(head?1:0)
+  caption:table.caption?textOf(table.caption).slice(0,200)||undefined:undefined,
+  columns,rows:slice,rendered_rows:total,
+  total_rows:virtualized?Math.max(declaredData,total):total,
+  virtualized
  };
 }
 
@@ -206,7 +254,7 @@ export async function extractContent(target,{offset=0,limit=contentPageSize,revi
  const result=scoped?
   await target.evaluate(pageContent,[skipSelector],{timeout:2000}):
   await target.locator("body").evaluate(pageContent,[skipSelector],{timeout:2000});
- if(!result)return {status:"STALE_REFERENCE"};
+ if(!result)return {status:"STALE_REFERENCE",data:{reason:"element_gone"}};
  const {text,links,links_truncated}=result;
  // Links remain part of the revision even when the response omits them.
  const current=await revisionOf(JSON.stringify([text,links,links_truncated]));
@@ -219,7 +267,7 @@ export async function extractContent(target,{offset=0,limit=contentPageSize,revi
 
 export async function extractRows(target,{table=0,cursor=0,limit=rowLimits.default}={}){
  if(![table,cursor,limit].every(Number.isSafeInteger)||table<0||cursor<0||limit<1||limit>rowLimits.max)return {status:"INVALID_INPUT"};
- const result=await target.evaluate(pageRows,[skipSelector,credentialSelector,{index:table,start:cursor,count:limit}]);
+ const result=await target.evaluate(pageRows,[skipSelector,{index:table,start:cursor,count:limit}]);
  if(result.status!=="OK")return result;
  const next=cursor+result.rows.length;
  return {...result,cursor,next_cursor:next<result.rendered_rows?next:null,complete:next>=result.rendered_rows&&!result.virtualized};

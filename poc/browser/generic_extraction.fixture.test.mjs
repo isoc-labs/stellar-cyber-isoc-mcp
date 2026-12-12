@@ -90,3 +90,115 @@ test("a read of a page that is still loading says LOADING; a finished empty page
   await context.close();
  });
 });
+
+test("C17 case-style extraction keeps labelled statuses and filters action and blank rows",{timeout:30000},async()=>{
+ await withChromium(async browser=>{
+  const page=await browser.newPage();
+  const result=await rowsOf(page,`<style>.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}</style>
+   <span id="description" class="sr-only">Needs review</span>
+   <table><tr><th>Alert</th><th>Status</th><th>Actions</th></tr>
+   <tr><td><button>Export</button></td><td role="menu"><span role="menuitem">Select</span></td><td><input type="checkbox"></td></tr>
+   <tr><td></td><td> </td><td></td></tr>
+   <tr><td>A-101</td><td><i aria-label="Open"></i></td><td><button>Open menu</button></td></tr>
+   <tr><td>A-102</td><td><i title="Closed"></i></td><td></td></tr>
+   <tr><td>A-103</td><td><i aria-describedby="description"></i></td><td></td></tr>
+   <tr><td>A-104</td><td><span class="sr-only">Available</span></td><td></td></tr></table>`);
+  assert.deepEqual(result.columns,["Alert","Status","Actions"]);
+  assert.deepEqual(result.rows.map(({cells})=>cells),[
+   ["A-101","Open",""],["A-102","Closed",""],["A-103","Needs review",""],["A-104","Available",""]
+  ]);
+  assert.equal(result.total_rows,4);
+ });
+});
+
+test("C17 AG Grid uses column IDs and virtual rows omit repeated headers",{timeout:30000},async()=>{
+ await withChromium(async browser=>{
+  const page=await browser.newPage();
+  const ag=await rowsOf(page,`<div class="ag-root"><div class="ag-header-row">
+   <div class="ag-header-cell" col-id="host"><span>Host</span></div><div class="ag-header-cell" col-id="state">State</div></div>
+   <div class="ag-row"><div class="ag-cell" col-id="state"><svg width="12" height="12"><title>Available</title></svg></div>
+   <div class="ag-cell" col-id="host">sensor-a</div></div>
+   <div class="ag-row"><div class="ag-cell" col-id="state">Busy</div></div></div>`);
+  assert.deepEqual(ag.columns,["Host","State"]);
+  assert.deepEqual(ag.rows.map(({cells})=>cells),[["sensor-a","Available"],["","Busy"]]);
+  const virtual=await rowsOf(page,`<div role="treegrid" aria-rowcount="100">
+   <div role="row"><div role="columnheader" aria-colindex="1">Alert</div><div role="columnheader" aria-colindex="2">State</div></div>
+   <div role="row"><div role="gridcell" aria-colindex="2">Open</div><div role="gridcell" aria-colindex="1">A-101</div></div>
+   <div role="row"><div role="columnheader">Alert</div><div role="columnheader">State</div></div>
+   <div role="row"><div role="gridcell">Alert</div><div role="gridcell">State</div></div>
+   <div role="row"><div role="gridcell">A-102</div><div role="gridcell">Closed</div></div></div>`);
+  assert.deepEqual(virtual.rows.map(({cells})=>cells),[["A-101","Open"],["A-102","Closed"]]);
+  assert.equal(virtual.virtualized,true);
+  const first=await extractRows(page,{limit:1});
+  const next=await extractRows(page,{limit:1,cursor:first.next_cursor});
+  assert.deepEqual(next.rows,[{row_index:1,cells:["A-102","Closed"]}]);
+ });
+});
+
+test("C17 observes a lightbox and an image navigation with image metadata",{timeout:30000},async()=>{
+ await withChromium(async browser=>{
+  const page=await browser.newPage();
+  const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","base64");
+  await page.route(origin+"/**",route=>new URL(route.request().url()).pathname==="/photo.png"?
+   route.fulfill({contentType:"image/png",body:png}):route.fulfill({contentType:"text/html",body:
+    '<main><button onclick="this.parentElement.inert=true;this.parentElement.setAttribute(\'aria-hidden\',\'true\');document.querySelector(\'aside\').hidden=false">Enlarge</button></main>'+
+    '<aside hidden role="dialog" aria-modal="true" aria-label="Image lightbox"><img src="/photo.png" alt="Documentation image" title="Enlarged diagram" width="400"></aside>'}));
+  const ui=createBrowserNavigation(page,origin,async()=>({authenticated:true}),{effectGate:createEffectGate()});
+  await page.goto(origin+"/docs");
+  const initial=await ui.observe({view:"interactive"});
+  const button=initial.data.items.find(item=>item.name==="Enlarge");
+  const click=await ui.act_point({revision:initial.data.revision,kind:"click",x:button.box.x+8,y:button.box.y+8});
+  assert.equal(click.status,"OK",JSON.stringify(click));
+  const modal=await ui.observe({view:"compact"});
+  assert.equal(modal.status,"OK",JSON.stringify(modal));
+  assert.deepEqual(modal.data.images,[{kind:"modal",alt:"Documentation image",title:"Enlarged diagram",width:1,height:1}]);
+  assert.ok(!modal.data.items.some(item=>item.name==="Enlarge"));
+  // Exercise the exact legacy rejection path independently of Chromium's AX representation.
+  const snapshot=page.ariaSnapshotJSON.bind(page);
+  page.ariaSnapshotJSON=async()=>null;
+  const unavailableTree=await ui.observe({view:"compact"});
+  assert.equal(unavailableTree.status,"OK");
+  assert.equal(unavailableTree.data.items[0].name,"Documentation image");
+  page.ariaSnapshotJSON=snapshot;
+  await page.goto(origin+"/photo.png");
+  const image=await ui.observe({view:"compact"});
+  assert.equal(image.status,"OK",JSON.stringify(image));
+  assert.deepEqual(image.data.images.map(({kind,width,height})=>[kind,width,height]),[["image_document",1,1]]);
+ });
+});
+
+test("C17 dense readiness waits for a unique witness despite unrelated frame churn and history restatement",{timeout:30000},async()=>{
+ await withChromium(async browser=>{
+  const page=await browser.newPage({viewport:{width:1000,height:700}});
+  await page.route(origin+"/**",route=>route.fulfill({contentType:"text/html",body:
+   '<main><h1>Case details</h1><table aria-label="Associated alerts">'+
+   '<tr><td>Alert</td></tr>'.repeat(3200)+'</table></main>'}));
+  await page.goto(origin+"/case");
+  const ui=createBrowserNavigation(page,origin,async()=>({authenticated:true}),{effectGate:createEffectGate(),
+   artifacts:{},captureAllowed:surface=>surface==="page"});
+  const target={surface:"page",path:"/case"};
+  const witnesses=[{role:"heading",name:"Associated alerts loaded"}];
+  const pending=ui.ready({target,witnesses,wait_ms:5000});
+  await page.waitForFunction(()=>!!window.__isocOutcome);
+  await page.evaluate(()=>{
+   history.replaceState(history.state,"",location.href);
+   const frame=document.createElement("iframe");
+   document.body.append(frame);
+   frame.remove();
+   document.querySelector("main").insertAdjacentHTML("afterbegin","<h2>Associated alerts loaded</h2>");
+  });
+  const ready=await pending;
+  assert.equal(ready.status,"OK",JSON.stringify(ready));
+  assert.equal(ready.data.state,"READY",JSON.stringify(ready));
+  const missing=await ui.ready({target,witnesses:[{role:"heading",name:"Missing"}],wait_ms:0});
+  assert.equal(missing.data.reason,"witness_not_unique_or_missing");
+  const viewed=await ui.observe({view:"interactive"});
+  await page.evaluate(()=>window.scrollTo(0,100));
+  const stale=await ui.act_point({kind:"hover",revision:viewed.data.revision,x:10,y:10});
+  assert.equal(stale.status,"STALE_REFERENCE");
+  assert.equal(stale.data.reason,"viewport_changed");
+  const fresh=await ui.observe({view:"interactive"});
+  assert.equal((await ui.preview({})).status,"OK");
+  assert.equal((await ui.act_point({kind:"hover",revision:fresh.data.revision,x:10,y:10})).status,"OK");
+ });
+});

@@ -1,3 +1,4 @@
+import {browserOutcomeReason} from "./browser_outcome_reason.mjs";
 // Private HTTP transport boundary. No built-in token issuer or public listener.
 // Trusted caller must supply a per-request authorization validator and a new
 // isolated adapter for each approved connection. Never accept MCP session ID
@@ -35,8 +36,9 @@ export async function openBrowserHttp({authorize,createBinding,createProductMcpS
  const clientLabel=info=>typeof info?.name==="string"?info.name.toLowerCase().replace(/[^a-z0-9._-]/gu,"-").slice(0,32)||undefined:undefined;
  const callDiagnostic=(client,event)=>{
    if(typeof event?.tool!=="string"||typeof event.status!=="string")return;
+   const reason=browserOutcomeReason(event.tool,event.status,event.reason);
    diagnostic({kind:"mcp_call",...(client===undefined?{}:{client}),tool:event.tool,status:event.status,
-     ...(Number.isSafeInteger(event.elapsed_ms)&&event.elapsed_ms>=0?{ms:event.elapsed_ms}:{})});
+     ...(reason?{reason}:{}),...(Number.isSafeInteger(event.elapsed_ms)&&event.elapsed_ms>=0?{ms:event.elapsed_ms}:{})});
  };
  function transportFault(phase,reason,started,detail={}){
    if(typeof onReject!=="function")return;

@@ -755,13 +755,18 @@ test("UB10 original image and PDF refs preserve bytes across ten private binding
    if(url.hostname===foreign){cdnHits++;return send("image/png",png);}
    if(url.pathname==="/"){
      res.setHeader("Set-Cookie","original_fixture=authorized; Secure; HttpOnly; SameSite=Strict; Path=/");
-     return send("text/html",Buffer.from(`<!doctype html><h1>Original resources</h1>
+     return send("text/html",Buffer.from(`<!doctype html><base href="/docs/"><h1>Original resources</h1><p id="ticker"></p>
        <img width="40" height="30" alt="Original PNG" src="/original.png">
        <img width="40" height="30" alt="Original JPEG" src="/original.png" srcset="/original.jpg?v=version-canary 1x">
        <figure aria-label="Single image figure"><img width="40" height="30" alt="Figure source" src="/original.png"></figure>
        <img width="40" height="30" alt="Inline image" src="data:image/png;base64,${png.toString("base64")}">
        <img width="40" height="30" alt="Foreign image" src="https://${foreign}:${port}/external.png">
        <a href="/original.pdf">Inline PDF</a><a href="/html">HTML file</a>
+       <a href="../original.pdf">Relative PDF</a><a href="../download/">Trailing slash</a>
+       <a href="/encoded%20file.pdf">Encoded PDF</a><a href="/attachment.pdf">Attachment PDF</a>
+       <a href="/original.pdf" target="_blank">New tab PDF</a>
+       <a href="/original.pdf?a=1&amp;b=2">Query PDF</a>
+       <a href="/original.png" target="_blank">Open image tab</a>
        <a href="/truncated.pdf">Truncated PDF</a><a href="/redirect.pdf">Redirect PDF</a>
        <a href="/original.pdf#page">Hash PDF</a>
        ${uniquePdfs.map((_,index)=>`<a href="/original-${index}.pdf">PDF ${index}</a>`).join("")}`));
@@ -771,7 +776,10 @@ test("UB10 original image and PDF refs preserve bytes across ten private binding
    if(!req.headers.cookie?.includes("original_fixture=authorized"))return res.writeHead(401).end();
    if(url.pathname==="/original.png")return send("image/png",png);
    if(url.pathname==="/original.jpg"&&url.search==="?v=version-canary")return send("image/jpeg",jpeg);
-   if(url.pathname==="/original.pdf")return send("application/pdf",pdf);
+   if(["/original.pdf","/download/","/encoded%20file.pdf","/attachment.pdf"].includes(url.pathname)){
+    if(url.pathname==="/attachment.pdf")res.setHeader("Content-Disposition",'attachment; filename="manual.pdf"');
+    return send("application/pdf",pdf);
+   }
    const selected=/^\/original-(\d)\.pdf$/u.exec(url.pathname);
    if(selected)return send("application/pdf",uniquePdfs[Number(selected[1])]);
    if(url.pathname==="/html")return send("text/html",Buffer.from("<h1>HTML must be refused</h1>"));
@@ -805,6 +813,11 @@ test("UB10 original image and PDF refs preserve bytes across ten private binding
    ["img","Original PNG",png,"image/png","/original.png"],
    ["img","Original JPEG",jpeg,"image/jpeg","/original.jpg"],
    ["link","Inline PDF",pdf,"application/pdf","/original.pdf"],
+   ["link","Relative PDF",pdf,"application/pdf","/original.pdf"],
+   ["link","New tab PDF",pdf,"application/pdf","/original.pdf"],
+   ["link","Trailing slash",pdf,"application/pdf","/download/"],
+   ["link","Encoded PDF",pdf,"application/pdf","/encoded%20file.pdf"],
+   ["link","Attachment PDF",pdf,"application/pdf","/attachment.pdf"],
    ["figure","Single image figure",png,"image/png","/original.png"]
  ];
  async function reference(ui,role,name){
@@ -814,8 +827,9 @@ test("UB10 original image and PDF refs preserve bytes across ten private binding
    assert.ok(item?.ref,name);
    return {revision:observed.data.revision,ref:item.ref,kind:"download"};
  }
- async function retrieve(binding,[role,name,bytes,mime,path]){
+ async function retrieve(binding,[role,name,bytes,mime,path],mutate=async()=>{}){
    const ref=await reference(binding.ui,role,name);
+   await mutate();
    const result=await binding.ui.act_ref(ref);
    assert.equal(result.status,"OK",JSON.stringify(result));
    const item=result.data;
@@ -835,7 +849,38 @@ test("UB10 original image and PDF refs preserve bytes across ten private binding
    retrieve(binding,["link","PDF "+index,uniquePdfs[index],"application/pdf","/original-"+index+".pdf"])));
  assert.equal(new Set(ids).size,10);
  const {binding,page}=bindings[0],{ui}=binding;
+ const numberOfTabs=binding.listPages().length;
  for(const original of originals)await retrieve(binding,original);
+ assert.equal(binding.listPages().length,numberOfTabs,"downloads do not activate their anchors");
+ const relative=originals.find(([,name])=>name==="Relative PDF");
+ await retrieve(binding,relative,()=>page.evaluate(()=>{
+   document.querySelector("#ticker").textContent="tick";
+   location.hash="details";
+ }));
+ await retrieve(binding,relative,()=>page.evaluate(()=>history.pushState({},"","/spa/route")));
+ await page.evaluate(()=>history.replaceState({},"","/"));
+ const rebased=await reference(ui,"link","Relative PDF");
+ await page.locator("base").evaluate(node=>node.href="/other/path/");
+ assert.deepEqual(await ui.act_ref(rebased),{status:"STALE_REFERENCE",data:{reason:"link_changed"}});
+ await page.locator("base").evaluate(node=>node.href="/docs/");
+ const query=await reference(ui,"link","Query PDF");
+ assert.equal((await ui.act_ref(query)).status,"FILE_TRANSFER_UNAVAILABLE");
+ await page.getByRole("link",{name:"Query PDF"}).evaluate(node=>node.search="?b=2&a=1");
+ assert.deepEqual(await ui.act_ref(query),{status:"STALE_REFERENCE",data:{reason:"link_changed"}});
+ const removed=await reference(ui,"link","Relative PDF");
+ await page.getByRole("link",{name:"Relative PDF"}).evaluate(node=>node.replaceWith(node.cloneNode(true)));
+ assert.deepEqual(await ui.act_ref(removed),{status:"STALE_REFERENCE",data:{reason:"element_gone"}});
+ const reloaded=await reference(ui,"link","Inline PDF");
+ await page.reload();
+ assert.deepEqual(await ui.act_ref(reloaded),{status:"STALE_REFERENCE",data:{reason:"document_changed"}});
+ const opened=await act(ui,"link","Open image tab","click");
+ assert.equal(opened.status,"OK",JSON.stringify(opened));
+ const popup=binding.listPages().find(entry=>entry.id===opened.data.page_ids?.[0]);
+ assert.ok(popup,"the approved image document is listed as a tab");
+ const imageTab=await popup.ui.observe({view:"compact"});
+ assert.equal(imageTab.status,"OK",JSON.stringify(imageTab));
+ assert.deepEqual(imageTab.data.images.map(({kind,width,height})=>[kind,width,height]),[["image_document",1,1]]);
+
  assert.equal((await binding.readArtifact(ids[1],{offset:0})).status,"NOT_OBSERVED");
  assert.deepEqual(await ui.act_ref(await reference(ui,"img","Inline image")),
    {status:"FILE_TRANSFER_UNAVAILABLE",data:{source_kind:"data"}});
@@ -1643,7 +1688,7 @@ test("UB01 dense and virtualized tables stay readable through the universal bind
      assert.equal(index,3000);
      const old=(await ui.observe({view:"rows"})).data.row_cursor;
      assert.equal((await ui.navigate({surface:"page",path:"/adaptive-window"})).status,"OK");
-     assert.deepEqual(await ui.observe({view:"rows",row_cursor:old}),{status:"STALE_REFERENCE"});
+     assert.deepEqual(await ui.observe({view:"rows",row_cursor:old}),{status:"STALE_REFERENCE",data:{reason:"observation_changed"}});
      const window=await ui.observe({view:"rows"});
      assert.equal(window.status,"OK");
      assert.equal(window.data.total_rows,1000);

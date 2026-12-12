@@ -1,6 +1,6 @@
-import {credentialFields,protectedBrowserView} from "./playwright_protected_view.mjs";
+import {baselineMainDocument,credentialFields,protectedBrowserView,restatedMainDocument} from "./playwright_protected_view.mjs";
 import {createOutcomeTracker} from "./outcome_tracker.mjs";
-import {createSemanticObserver,recordBrowserDiagnostic} from "./playwright_semantics.mjs";
+import {createSemanticObserver,recordBrowserDiagnostic,staleReference} from "./playwright_semantics.mjs";
 import {refPressKeys,refPressModifiers,refTypeMaxLength,universalBoundKinds,universalPointActions,universalRefActions} from "./universal_policy.mjs";
 import {rowLimits} from "./page_extract.mjs";
 import {createExactOriginMatcher,publicWebUrl} from "./same_site.mjs";
@@ -681,7 +681,8 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
   async function dragRef(source,target,actionTimeout,reservation){
     const shown={surface:source.data.surface,ref:source.data.ref};
     const current=async()=>await source.stillCurrent()&&await target.stillCurrent();
-    if(source.frame!==target.frame||!await current())return {status:"STALE_REFERENCE"};
+    if(source.frame!==target.frame)return staleReference("frame_changed");
+    if(!await current())return staleReference();
     if([source,target].some(entry=>!entry.locator||entry.data.role==="file"||!entry.data.enabled))
       return {status:"CONTROL_NOT_READY"};
     return leased(async()=>{
@@ -698,14 +699,14 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       });
       try{
         await source.element.scrollIntoViewIfNeeded({timeout:actionTimeout()});
-        if(!await current())return {status:"STALE_REFERENCE"};
+        if(!await current())return staleReference();
         const [fromBox,toBox]=await Promise.all([source,target].map(entry=>
           entry.element.boundingBox({timeout:actionTimeout()})));
         if(!fromBox||!toBox||!await hittable(source)||!await hittable(target))
           return {status:"CONTROL_NOT_READY"};
         const from=centre(fromBox),to=centre(toBox);
         await page.mouse.move(from.x,from.y);
-        if(!await current())return {status:"STALE_REFERENCE"};
+        if(!await current())return staleReference();
         watch=await source.element.evaluateHandle((node,destination)=>{
           const doc=node.ownerDocument;
           const state={started:false,dropped:false,targetDropped:false,changed:false};
@@ -734,7 +735,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         },target.element);
         page.on("request",onRequest);
         mark=await tracker?.begin();
-        if(!await current())return {status:"STALE_REFERENCE"};
+        if(!await current())return staleReference();
         const sameCentre=async(entry,point)=>{
           const box=await entry.element.boundingBox({timeout:actionTimeout()});
           if(!box)return false;
@@ -742,7 +743,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
           return next.x===point.x&&next.y===point.y&&await hittable(entry);
         };
         if(!await sameCentre(source,from)||!await sameCentre(target,to))return {status:"CONTROL_NOT_READY"};
-        if(!await current())return {status:"STALE_REFERENCE"};
+        if(!await current())return staleReference();
         if(expired())return {status:"DEADLINE_REACHED"};
         try{
           await page.mouse.down();
@@ -803,7 +804,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       kind==="choose"?role==="combobox":kind==="press"?clickable.has(role)||fillable.has(role):kind==="select"?["tab","option","menuitem","menuitemradio","menuitemcheckbox"].includes(role):false);
     if(!applicable)return unsupportedAction();
     if(!["hover","scroll"].includes(kind)&&(!data.enabled||!await element.isEnabled()))return {status:"CONTROL_NOT_READY"};
-    if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+    if(!await stillCurrent())return staleReference();
     if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
     const shown={surface:data.surface,...(data.object?{object:data.object}:{}),ref:data.ref};
     return leased(async()=>{
@@ -815,7 +816,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
             node.getAttribute(controlRole==="menuitemradio"||controlRole==="menuitemcheckbox"?"aria-checked":"aria-selected")==="true"),role);
         if(selection&&await readSelection())
           return await stillCurrent()?{status:"OK",data:{...shown,outcome:"ALREADY_SELECTED",
-            outcome_facts:{selected_confirmed:true}}}:{status:"STALE_REFERENCE"};
+            outcome_facts:{selected_confirmed:true}}}:staleReference();
         if((kind==="fill"||kind==="type")&&!await element.isEditable())return {status:"CONTROL_NOT_READY"};
         const slider=kind==="slide"?await readSlider(element):null;
         if(kind==="slide"){
@@ -824,12 +825,12 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         }
         const mark=kind==="contextclick"?null:await tracker?.begin();
         let chosen,typed,slide,contextFacts;
-        if(complexRefActions.has(kind)&&!await stillCurrent())return {status:"STALE_REFERENCE"};
+        if(complexRefActions.has(kind)&&!await stillCurrent())return staleReference();
         if(kind==="click"||kind==="select")await element.click({timeout:actionTimeout()});
         else if(kind==="dblclick")await element.dblclick({timeout:actionTimeout()});
         else if(kind==="contextclick"){
           contextFacts=await contextClick(frame,element,stillCurrent,actionTimeout,reservation);
-          if(!contextFacts)return {status:"STALE_REFERENCE"};
+          if(!contextFacts)return staleReference();
         }
         else if(kind==="slide")slide=await slideTo(input.value,slider,element,stillCurrent,actionTimeout);
         else if(kind==="hover")await element.hover({timeout:actionTimeout()});
@@ -923,30 +924,33 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       if(bound.status)return bound;
       input={...input,revision:bound.revision,ref:bound.ref};
     }
-    return semantics.resolve(input,scope,async({data,element,locator,frame,stillCurrent,matchesLink})=>{
+    return semantics.resolve(input,scope,async({data,element,locator,frame,stillCurrent,matchesLink,checkLink})=>{
       if(input.kind==="download"){
         if(!downloadBrowserOriginal||!["img","figure","link"].includes(data.role)||!data.enabled||
            !await element.isEnabled())return {status:"FILE_TRANSFER_UNAVAILABLE"};
         const readSource=()=>element.evaluate((node,role)=>{
           if(role==="link")return node instanceof HTMLAnchorElement&&node.getAttribute("href")?
-            {href:node.getAttribute("href"),url:node.href}:null;
+            {url:node.href}:null;
           const images=role==="figure"?node.querySelectorAll("img"):null;
           const image=node instanceof HTMLImageElement?node:images?.length===1?images[0]:null;
           return image&&(image.currentSrc||image.src)?{url:image.currentSrc||image.src}:null;
         },data.role);
-        const source=await readSource();
         const kind=data.role==="link"?"link":"image";
-        if(!source)return {status:"FILE_TRANSFER_UNAVAILABLE"};
-        if(kind==="link"&&!matchesLink(source.href))return {status:"STALE_REFERENCE"};
+        const source=await readSource().catch(()=>null);
+        if(!source)return (checkLink?await checkLink():null)??{status:"FILE_TRANSFER_UNAVAILABLE"};
+        if(kind==="link"&&!matchesLink(source.url))return staleReference("link_changed");
         const checked=originalDownloadTarget(source.url,kind,publicContext?new URL(frame.url()).origin:origin,new URL(frame.url()).origin);
         if(checked.status)return checked;
-        const current=async()=>{
-          if(!await stillCurrent())return false;
+        const checkReference=checkLink??(async()=>await stillCurrent()?null:staleReference("download_source_changed"));
+        const checkSource=async()=>{
+          const before=await checkReference();
+          if(before)return before;
           const latest=await readSource().catch(()=>null);
-          return latest?.url===source.url&&latest.href===source.href&&await stillCurrent();
+          if(latest?.url!==source.url)return staleReference("download_source_changed");
+          return checkReference();
         };
         if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
-        return downloadBrowserOriginal(checked,frame,current,data.surface,actionTimeout(),
+        return downloadBrowserOriginal(checked,frame,checkSource,data.surface,actionTimeout(),
           registeredSite||publicContext?nativeSignIn:async()=>null);
       }
       if(input.kind==="drag"){
@@ -964,7 +968,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       if(data.capture_only||data.role==="file")return unsupportedAction();
       if(input.kind==="wait"){
         try{await element.waitForElementState("stable",{timeout:actionTimeout()});}catch{return {status:"CONTROL_NOT_READY"};}
-        return await stillCurrent()?{status:"OK",data:{...data,outcome:"VISIBLE_STABLE"}}:{status:"STALE_REFERENCE"};
+        return await stillCurrent()?{status:"OK",data:{...data,outcome:"VISIBLE_STABLE"}}:staleReference();
       }
       if(input.kind==="open"&&data.role==="link"&&await element.evaluate(node=>node.hasAttribute("download")))
         return navigationResult(()=>genericAct({...input,kind:"click"},data,element,stillCurrent,actionTimeout,reservation),reservation);
@@ -981,7 +985,8 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         if(link?.local&&effectGate){
           const destination=new URL(link.resolved),current=new URL(page.url());
           if(destination.href===current.href.split("#")[0]+link.href){
-            if(!matchesLink(link.href)||!await stillCurrent())return {status:"STALE_REFERENCE"};
+            if(!matchesLink(link.resolved))return staleReference("link_changed");
+            if(!await stillCurrent())return staleReference();
             if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
             return navigationResult(async()=>{
               const result=await leased(async()=>{
@@ -1009,8 +1014,8 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
           let destination;
           try{destination=new URL(link.resolved);}catch{return unsupportedAction();}
           if(!siteMatcher.contains(destination)||(!publicContext&&destination.hash))return unsupportedAction();
-          if(!matchesLink(link.href))return {status:"STALE_REFERENCE"};
-          if(!await stillCurrent())return {status:"STALE_REFERENCE"};
+          if(!matchesLink(link.resolved))return staleReference("link_changed");
+          if(!await stillCurrent())return staleReference();
           if(reservation&&performance.now()>=reservation.expires)return {status:"DEADLINE_REACHED"};
           const linkTarget={surface:"page",url:destination.href};
           return navigationResult(()=>leased(async()=>{
@@ -1040,16 +1045,19 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
   function ready(input,reservation=null){
     if(!validReady(input,isTarget))return invalid();
     return run(async()=>{
-      if(!targetIsCurrent(input.target))return {status:"SURFACE_NOT_OBSERVED"};
+      if(!targetIsCurrent(input.target))return {status:"SURFACE_NOT_OBSERVED",data:{reason:"target_mismatch"}};
+      baselineMainDocument(page);
       let navigated=false;
-      const documentChanged=()=>{navigated=true;};
-      const frameEvents=["framenavigated","frameattached","framedetached"];
-      for(const event of frameEvents)page.on?.(event,documentChanged);
+      const documentChanged=frame=>{
+        if(frame===page.mainFrame?.()&&!restatedMainDocument(page,frame))navigated=true;
+      };
+      page.on?.("framenavigated",documentChanged);
       const quietMs=tracker?input.quiet_ms??400:0;
       let quietSince=null;
       const onRequest=()=>{if(tracker.inFlight())quietSince=null;};
       if(quietMs>0)page.on("request",onRequest);
       try{
+        const mark=await tracker?.begin();
         const initial=await protectedView();
         if(initial.denial)return initial.denial;
         const documents=[page];
@@ -1070,7 +1078,6 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
             name:(node.getAttribute("aria-label")??"").replace(/[\x00-\x1f\x7f-\x9f]/gu," ").trim().slice(0,120)
           })),credentialFields);
         const started=performance.now(),until=started+budget(input.wait_ms,reservation);
-        const mark=await tracker?.begin();
         let results,regions,witnessesReady,quiet;
         for(;;){
           results=await measure();
@@ -1089,12 +1096,16 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         }
         const final=await protectedView();
         if(final.denial)return final.denial;
-        if(navigated||!targetIsCurrent(input.target))return {status:"SURFACE_NOT_OBSERVED"};
+        const replaced=mark&&(await tracker.settle(mark,{quietMs:0,maxMs:0})).document_changed;
+        if(navigated||replaced||!targetIsCurrent(input.target))
+          return {status:"SURFACE_NOT_OBSERVED",data:{reason:navigated||replaced?"document_changed":"target_mismatch"}};
         const confirmed=results.filter(result=>result.ready).length;
         const state=witnessesReady?(quiet?"READY":"STILL_LOADING"):
           "PARTIAL";
+        const busyWitness=regions.length||results.some(result=>result.available&&!result.ready);
+        const reason=busyWitness?"busy_region":!witnessesReady?"witness_not_unique_or_missing":"quiet_window_missing";
         const data={...scope(),state,witnesses_confirmed:confirmed,witnesses_required:results.length,
-          busy_regions:regions,elapsed_ms:Math.ceil(performance.now()-started),
+          busy_regions:regions,...(state==="READY"?{}:{reason}),elapsed_ms:Math.ceil(performance.now()-started),
           witnesses_matched:input.witnesses.filter((_,index)=>results[index].available)};
         if(state!=="READY"){
           const blocked=blockedRequests();
@@ -1109,7 +1120,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         return {status:"OK",data};
       }finally{
         if(quietMs>0)page.off?.("request",onRequest);
-        for(const event of frameEvents)page.off?.(event,documentChanged);
+        page.off?.("framenavigated",documentChanged);
       }
     },reservation);
   }
@@ -1153,7 +1164,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         const sameTarget=async()=>await options.stillCurrent()&&await stillCurrent();
         if(frame!==page.mainFrame())return {status:"FORBIDDEN"};
         const captured=await renderOriginalPng(page,input,{...options,element,stillCurrent:sameTarget});
-        return await sameTarget()?captured:{status:"STALE_REFERENCE"};
+        return await sameTarget()?captured:staleReference();
       });
     });
     if(generation!==clientGeneration)return {status:"AUTH_REQUIRED"};

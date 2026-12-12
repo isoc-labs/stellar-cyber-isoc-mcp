@@ -21,6 +21,14 @@ Status values: IMPLEMENTED, PARTIAL, REUSE (existing technique to adapt), NEW, V
 | Optional API | Existing supported Stellar operations for speed and exact readback; separate regression and exposed-surface verification (O-05); no initial expansion, never a substitute for a failed browser step. | existing | IMPLEMENTED |
 | Dynamic API discovery, other applications, DataRelay Link | Later milestone. | follow-up | NOT STARTED |
 
+## Observation and reference behavior
+
+- Original link downloads bind the exact observed anchor and resolved URL in its document. Relative links use the browser's base URL. A surviving main-frame anchor with an unchanged destination can be downloaded after a same-document URL change. Inline PDF, attachment and new-tab links use the existing original-byte stream. The approved-origin, query, fragment and redirect restrictions still apply. Successful downloads report bytes and SHA-256.
+- Stale results carry a fixed `data.reason`, such as `document_changed`, `element_gone`, `link_changed`, `expired` or `superseded`. Point actions also report `viewport_changed` for mismatched geometry and `point_target_changed` when the hit target changes during the action. Refresh the interactive observation and use a preview from the current viewport before acting again. The journal records allowlisted reason words.
+- Compact and interactive observations report visible enlarged images in `images`, with natural pixel dimensions and alt and title text when present. `kind` is `modal` for images in a visible modal and `image_document` for Chromium's standalone image page. Popup listing and site access use the existing tab rules.
+- The rows view separates column headers from data for HTML tables, ARIA grids and AG Grid layouts. It excludes repeated headers, blank rows and action-only rows. It aligns data by column ID or index and uses accessible descriptions for icon-only cells, including labels, titles, alternative text and visually hidden text.
+- Readiness requires unique visible witnesses in the main document, clear busy regions and a quiet interval. An unrelated frame lifecycle event or same-address history update can occur during the wait. A partial or loading result identifies the missing witness, busy region or quiet interval using a fixed reason.
+
 ## Browser time zone and locale
 
 New browser contexts use the deployment's `browserTimezoneId` (default `Asia/Seoul`).

@@ -1,3 +1,4 @@
+import {browserOutcomeReason} from "../mcp/browser_outcome_reason.mjs";
 import {sanitizeRequestDiagnostic} from "../browser/request_diagnostics.mjs";
 import {OPEN_FAILURE_CAUSES,OPEN_FAILURE_STAGES} from "../mcp/open_failure.mjs";
 // Process entrypoint for the direct-Playwright Gateway. It joins the existing
@@ -200,9 +201,10 @@ export function diagnosticLogger(write){
    return;
   }
   if(event?.kind==="mcp_call"){
-   // One tool outcome: a fixed client label, a tool name, a status code and a duration. Never arguments or results.
+   // One tool outcome: a fixed client label, a tool name, a status code, a duration and an allowlisted reason.
    if(/^[a-z][a-z_]{0,47}$/.test(event.tool)&&/^[A-Z][A-Z0-9_]{1,47}$/.test(event.status))
     write(JSON.stringify({event:"mcp_call",client:clientLabel(event.client),tool:event.tool,status:event.status,
+     reason:browserOutcomeReason(event.tool,event.status,event.reason),
      ms:Number.isSafeInteger(event.ms)&&event.ms>=0?event.ms:undefined}));
    return;
   }
