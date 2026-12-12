@@ -1,3 +1,4 @@
+import {measurePhase,startPhase,timedStep} from "../mcp/call_timing.mjs";
 import {baselineMainDocument,credentialFields,protectedBrowserView,restatedMainDocument} from "./playwright_protected_view.mjs";
 import {createOutcomeTracker} from "./outcome_tracker.mjs";
 import {createSemanticObserver,recordBrowserDiagnostic,staleReference} from "./playwright_semantics.mjs";
@@ -273,16 +274,17 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       const left=deadline-performance.now();
       if(left<=0)return browserBusy();
       let timer;
+      const endWait=startPhase("queue_wait");
       try{
         await Promise.race([(batchReservation?.done??busy).promise,
           new Promise(resolve=>{timer=setTimeout(resolve,left);})]);
-      }finally{clearTimeout(timer);}
+      }finally{clearTimeout(timer);endWait();}
     }
     if(generation!==clientGeneration)return {status:"AUTH_REQUIRED"};
     const authorized=async()=>(await verify()).authenticated===true&&generation===clientGeneration;
     busy=Promise.withResolvers();expectNewPage=false;
     try{
-      const ready=await authorized();
+      const ready=await measurePhase("authorize",authorized);
       // A waiting dialog stops the page, so every command says so at once instead of hanging behind it.
       if(dialogs&&ready){
         const waiting=dialogs.current();
@@ -306,11 +308,11 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       let result;
       if(dialogs){
         // The action stalls behind a dialog it opened; the dialog ends the wait and is returned to the caller.
-        const raced=await dialogs.guard(action());
+        const raced=await dialogs.guard(reservation?action():measurePhase("browser_dispatch",action));
         result=raced.dialog?{status:"OK",data:{outcome:"DISPATCHED",dialog:raced.dialog,outcome_facts:{dialog_pending:true}}}:raced.value;
         const told=dialogs.take();
         if(told.length)result={...result,data:{...result.data,dialogs:told}};
-      }else result=await action();
+      }else result=await (reservation?action():measurePhase("browser_dispatch",action));
       if(publicContext){
         const outcome=publicNavigation();
         if(outcome)return outcome;
@@ -419,7 +421,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
   }
   async function settleOutcome(mark,reservation){
     if(!tracker)return {};
-    return redactOutcome(await tracker.settle(mark,{maxMs:budget(3000,reservation),requestQuiet:true}));
+    return redactOutcome(await measurePhase("page_settle",()=>tracker.settle(mark,{maxMs:budget(3000,reservation),requestQuiet:true})));
   }
   function redactOutcome({dispatched,...facts}){
     const redaction={};
@@ -882,8 +884,8 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         tracker?.dispatched(mark);
         let facts;
         if(link&&mark){
-          const settled=await tracker.settleDestination(mark,{maxMs:Math.max(0,deadline-performance.now()),
-            dispatchMs:Date.now()-mark.startedAt,matches:url=>sameAddress(url,link)});
+          const settled=await measurePhase("page_settle",()=>tracker.settleDestination(mark,{maxMs:Math.max(0,deadline-performance.now()),
+            dispatchMs:Date.now()-mark.startedAt,matches:url=>sameAddress(url,link)}));
           facts=redactOutcome(settled.facts);
           detail={outcome_detail:settled.outcome,phase_ms:settled.phase_ms};
         }else{
@@ -968,7 +970,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       // A named container is only known to the target lookup, so it never binds from an observation.
       let bound=Object.hasOwn(binding.target,"within")?{status:"TARGET_NOT_FOUND",data:{reason:"no_observation"}}:bindTarget(binding);
       if(bound.status&&observationUndecided.has(bound.data?.reason)){
-        const located=await semantics.locate(binding.target,scope);
+        const located=await measurePhase("dom_read",()=>semantics.locate(binding.target,scope));
         bound=located.status==="OK"?{revision:located.data.revision,ref:located.data.items[0].ref}:
           located.data?.candidates?{...located,data:{...located.data,candidates:located.data.candidates.map(summarize)}}:located;
       }
@@ -1085,7 +1087,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
           return !!target&&!["_self","_parent","_top"].includes(target);
         }).catch(()=>false);
       return navigationResult(()=>genericAct(input,data,element,stillCurrent,actionTimeout,reservation,frame),reservation);
-    });
+    },reservation?.revision===input.revision?tracker?.begin:null);
     },reservation,!["download","drag","slide"].includes(input.kind));
   }
   function actTarget(input,reservation=null,observations={results:[],complete:new WeakSet()}){
@@ -1095,7 +1097,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
   }
   function ready(input,reservation=null){
     if(!validReady(input,isTarget))return invalid();
-    return run(async()=>{
+    return run(()=>measurePhase("ready_wait",async()=>{
       if(!targetIsCurrent(input.target,true))return {status:"SURFACE_NOT_OBSERVED",data:{reason:"target_mismatch"}};
       baselineMainDocument(page);
       let navigated=false;
@@ -1138,8 +1140,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
           const surface=signals?.surface;
           const measured=typeof surface?.document==="boolean";
           const documentReady=measured?surface.document:!tracker||signals?.activity?.loading===false;
-          results=await measure();
-          regions=await busyRegions();
+          [results,regions]=await Promise.all([measure(),busyRegions()]);
           witnessesReady=!regions.length&&results.every(result=>result.ready)&&(!semantic||await semantic.count()===1);
           if(signals?.requests)quietSince=null;
           else quietSince??=performance.now();
@@ -1191,7 +1192,7 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       }finally{
         page.off?.("framenavigated",documentChanged);
       }
-    },reservation);
+    }),reservation);
   }
   // D6: URL and title of the top-level page, sampled just before the screenshot is taken.
   async function pageSource(shown=page,titleWaitMs=1000){
@@ -1217,8 +1218,8 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
       try{
         if(!await stillCurrent())return {status:"FORBIDDEN"};
         const source=await pageSource();
-        const output=await render({locator:undefined,dpr:deviceScaleFactor,
-          timeout:budget(timeout,reservation),stillCurrent});
+        const output=await measurePhase("capture_encode",()=>render({locator:undefined,dpr:deviceScaleFactor,
+          timeout:budget(timeout,reservation),stillCurrent}));
         return await stillCurrent()?{...output,shown,source}:{status:"FORBIDDEN"};
       }finally{for(const event of frameEvents)page.off?.(event,navigation);}
     },reservation,false,false,false,true);
@@ -1234,15 +1235,16 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         if(frame!==page.mainFrame())return {status:"FORBIDDEN"};
         const captured=await renderOriginalPng(page,input,{...options,element,stillCurrent:sameTarget});
         return await sameTarget()?captured:staleReference();
-      });
+      },reservation?.revision===input.revision?tracker?.begin:null);
     });
     if(generation!==clientGeneration)return {status:"AUTH_REQUIRED"};
     if(output.status!=="OK")return {status:output.status,...(output.data?{data:output.data}:{}),...(publicContext&&output.reason?{reason:output.reason}:{})};
     const {surface}=output.shown;
     const expected=size=>size&&{width:size.width*output.dpr,height:size.height*output.dpr};
-    if(output.captures)return artifacts.storeCaptures(output.captures.map(capture=>
-      ({...capture,expected:expected(capture.expected)})),surface,output.render,output.source,browserSettings);
-    return artifacts.store(output.bytes,surface,output.expectedPixels??expected(output.expected),output.render,output.tile,output.source,browserSettings);
+    return measurePhase("artifact_store",()=>output.captures?
+      artifacts.storeCaptures(output.captures.map(capture=>({...capture,expected:expected(capture.expected)})),
+        surface,output.render,output.source,browserSettings):
+      artifacts.store(output.bytes,surface,output.expectedPixels??expected(output.expected),output.render,output.tile,output.source,browserSettings));
   }
   async function preview(input){
     if(!exact(input,[]))return invalid();
@@ -1271,8 +1273,10 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
     return run(async()=>{
       if(!location())return {status:"SURFACE_NOT_OBSERVED"};
       try{
-        const result=await semantics.observe(input,scope,tracker?.begin);
-        return result.status==="OK"&&result.data&&typeof result.data==="object"?{...result,data:{...result.data,render:await renderState()}}:result;
+        const result=await measurePhase("dom_read",()=>semantics.observe(input,scope,tracker?.begin));
+        if(result.status!=="OK"||!result.data||typeof result.data!=="object")return result;
+        const render=await measurePhase("dom_read",renderState);
+        return measurePhase("observe_build",()=>({...result,data:{...result.data,render}}));
       }catch{
         const reason="projection_failed";
         recordBrowserDiagnostic(page,{reason});
@@ -1314,11 +1318,11 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         const landed=new URL(url);
         return landed.origin===destination.origin&&landed.pathname===destination.pathname;
       };
-      const settled=tracker?await tracker.settleDestination(mark,{
+      const settled=tracker?await measurePhase("page_settle",()=>tracker.settleDestination(mark,{
         matches:matchDestination,waitForReady:true,
         dispatchMs:Date.now()-mark.startedAt,
         maxMs:Math.max(0,Math.min(budget(3000,reservation),deadline-performance.now()))
-      }):null;
+      })):null;
       const outcomeFacts=settled?{outcome_facts:redactOutcome(settled.facts),
         outcome_detail:response&&response.status()>=400?"failed":settled.outcome,phase_ms:settled.phase_ms}:{};
       if(response&&!response.ok()&&scope()&&response.url()===page.url()){
@@ -1364,9 +1368,12 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
     try{
       for(const step of input.steps){
         reservation.expect=step.expect??null;
-        const result=await batchOperations[step.op](step.args,reservation,step.op==="act_target"?{results,complete}:undefined);
+        const result=await timedStep(()=>batchOperations[step.op](step.args,reservation,step.op==="act_target"?{results,complete}:undefined));
         if(result.status==="AUTH_REQUIRED"){
-          if(!results.some(entry=>entry.dispatched===true||entry.dispatched==="unknown"))return result;
+          if(!results.some(entry=>entry.dispatched===true||entry.dispatched==="unknown")){
+            const {phase_ms,...failure}=result;
+            return failure;
+          }
           // Earlier steps already acted; report them so the caller does not replay the batch after signing in again.
           results.push({op:step.op,...result,executed:true,...(dispatchingOps.has(step.op)?{dispatched:"unknown"}:{})});
           return {...result,data:{complete:false,stopped_at:results.length-1,stop_reason:"AUTH_REQUIRED",
@@ -1376,7 +1383,10 @@ export function createBrowserNavigation(page,origin,verify,{captureAllowed=()=>f
         const marker=dispatchMarker(step.op,result);
         const entry={op:step.op,...result,executed:true,...marker};
         results.push(entry);
-        if(step.op==="observe"&&!Object.hasOwn(step.args,"cursor")&&step.args.view!=="target")complete.add(entry);
+        if(step.op==="observe"){
+          reservation.revision=result.status==="OK"?result.data?.revision:undefined;
+          if(!Object.hasOwn(step.args,"cursor")&&step.args.view!=="target")complete.add(entry);
+        }
         const reason=result.status!=="OK"?result.status:result.data?.dialog?"DIALOG_PENDING":step.op==="ready"&&result.data.state!=="READY"?result.data.state:null;
         if(reason)return {status:"OK",data:{complete:false,stopped_at:results.length-1,stop_reason:reason,
           not_executed:input.steps.length-results.length,recovery:recoveryHint(step.op,reason,marker.dispatched),results}};

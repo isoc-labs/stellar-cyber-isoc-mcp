@@ -1,3 +1,4 @@
+import {callPhases} from "../mcp/call_timing.mjs";
 import {browserOutcomeReason} from "../mcp/browser_outcome_reason.mjs";
 import {sanitizeRequestDiagnostic} from "../browser/request_diagnostics.mjs";
 import {OPEN_FAILURE_CAUSES,OPEN_FAILURE_STAGES} from "../mcp/open_failure.mjs";
@@ -208,6 +209,19 @@ export function diagnosticLogger(write){
    const tools=Array.isArray(event.tools)?event.tools.filter(tool=>/^[a-z][a-z_]{0,47}$/.test(tool?.name)&&/^[a-f0-9]{10}$/.test(tool?.digest)).slice(0,64):[];
    write(JSON.stringify({event:"mcp_tools",client:clientLabel(event.client),count:tools.length,
     digest:/^[a-f0-9]{16}$/.test(event.digest)?event.digest:undefined,tools:tools.map(tool=>tool.name+":"+tool.digest)}));
+   return;
+  }
+  if(event?.kind==="mcp_call_timing"){
+   if(/^[a-z][a-z_]{0,47}$/.test(event.tool)&&/^[A-Z][A-Z0-9_]{1,47}$/.test(event.status)&&
+      /^[a-f0-9-]{36}$/.test(event.correlation_id)){
+    const phase_ms=Object.fromEntries(callPhases.filter(phase=>Number.isSafeInteger(event.phase_ms?.[phase])&&event.phase_ms[phase]>=0)
+      .map(phase=>[phase,event.phase_ms[phase]]));
+    write(JSON.stringify({event:"mcp_call_timing",tool:event.tool,status:event.status,correlation_id:event.correlation_id,
+     session_hash:/^[a-f0-9]{12}$/.test(event.session_hash)?event.session_hash:undefined,
+     request_id_kind:["number","string"].includes(event.request_id_kind)?event.request_id_kind:undefined,
+     protocol_version:/^20[0-9]{2}-[0-9]{2}-[0-9]{2}$/.test(event.protocol_version)?event.protocol_version:undefined,
+     ms:Number.isSafeInteger(event.ms)&&event.ms>=0?event.ms:undefined,phase_ms}));
+   }
    return;
   }
   if(event?.kind==="mcp_call"){

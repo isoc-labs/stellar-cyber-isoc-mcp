@@ -1179,19 +1179,31 @@ export function createSemanticObserver(page,fileTransfer=false,
    return {status:"OK",data:since===undefined?data:{...data,format:"full"}};
  }
 
- async function resolve(input,scope,useElement=null){
+ async function resolve(input,scope,useElement=null,mutationProbe=null){
    const started=performance.now();
    let mode=configuredMode==="auto"?"snapshot":configuredMode;
+   let reuseProof=null;
    try{
      return await resolveCurrent(input,scope,useElement,async (current,selected)=>{
        if(selected.pinned)mode="fast";
        else if(configuredMode==="auto"){
+         // Within a batch, reuse the Playwright ref from the preceding projection
+         // when the document mutation proof still matches. resolveFast rechecks
+         // the exact element, accessibility identity and credential boundary.
+         if(mutationProbe&&selected.frame===page.mainFrame?.()&&selected.identity&&
+            selected.expectedName!==undefined&&current.mark?.origin!=null&&current.mark.count>=0){
+           const unchanged=async()=>sameMutation(await mutationProbe(),current.mark);
+           if(await unchanged()){
+             reuseProof=unchanged;
+             return mode="fast";
+           }
+         }
          const nodes=await page.evaluate(domNodeCount);
          const estimatedMs=current.snapshotMs*Math.max(1,nodes/Math.max(1,current.domNodes));
          if(nodes>=denseNodeThreshold||estimatedMs>=Math.min(snapshotBudgetMs,caps.timeout))mode="fast";
        }
        return mode;
-     });
+     },()=>reuseProof?.());
    }finally{
      recordBrowserDiagnostic(page,{resolve_ms:Math.ceil(performance.now()-started),resolve_mode:mode});
    }
@@ -1242,7 +1254,7 @@ export function createSemanticObserver(page,fileTransfer=false,
    return null;
  }
 
- async function resolveCurrent({revision,ref,kind},scope,useElement,selectMode){
+ async function resolveCurrent({revision,ref,kind},scope,useElement,selectMode,checkReuse){
    const current=active,before=scope();
    const selected=current?.refs.get(ref);
    const valid=()=>active===current&&selectionCurrent(selected)&&current?.revision===revision&&Date.now()<current.expires&&
@@ -1317,7 +1329,7 @@ export function createSemanticObserver(page,fileTransfer=false,
      const {element,stillCurrent}=target;
      try{
        const box=geometry(await element.boundingBox({timeout:caps.timeout}));
-       if(!box||!await stillCurrent())return staleNow();
+       if(!box||!await stillCurrent()||await checkReuse()===false)return staleNow();
        const {role,name,clickable,path}=selected;
        const data={...before,ref,role,...frameField(path),...(clickable?{clickable:true}:{}),
          ...(!formFields.has(role)&&name?{name}:{}),box,enabled:await element.isEnabled(),

@@ -149,3 +149,55 @@ test("session diagnostics name only initialization, making room and closure",asy
    if("ms" in event)assert.ok(Number.isSafeInteger(event.ms)&&event.ms>=0);
  }
 });
+
+test("unknown sessions return fixed guidance and no effect",async t=>{
+ const {h,send,dispatched}=await fixture(t);
+ try{
+   const {res,done}=send({method:"tools/call",id:1},"unknown-session");
+   await done;
+   assert.equal(res.status,404);
+   assert.deepEqual(JSON.parse(res.body).error.data,{status:"SESSION_GONE",effect:"none"});
+   assert.equal(dispatched(),0);
+ }finally{await h.close();}
+});
+
+test("shutdown during admission returns a typed pre-dispatch response",async t=>{
+ let release;
+ const entered=Promise.withResolvers();
+ const {h,send,dispatched}=await fixture(t,{authorize:async()=>{
+   entered.resolve();
+   await new Promise(resolve=>{release=resolve;});
+   return "owner";
+ }});
+ const {res,done}=send({method:"tools/call",id:1},"fixture-session");
+ await entered.promise;
+ await h.close();
+ release();
+ await done;
+ assert.equal(res.status,503);
+ assert.deepEqual(JSON.parse(res.body).error.data,{status:"TRANSPORT_CLOSING",effect:"none"});
+ assert.equal(dispatched(),0);
+});
+
+test("an early response close does not retire its session",async t=>{
+ const {h,send,dispatched}=await fixture(t);
+ try{
+   await send({method:"initialize"}).done;
+   const first=send({method:"tools/call",id:1},"fixture-session");
+   await first.done;
+   first.res.emit("close");
+   assert.equal(h.cleanupStatus().active_transports,1);
+   await send({method:"tools/call",id:2},"fixture-session").done;
+   assert.equal(dispatched(),3);
+ }finally{await h.close();}
+});
+
+test("shutdown during an admitted request reports an unknown effect",async t=>{
+ const {h,send}=await fixture(t);
+ await send({method:"initialize"}).done;
+ const running=send({method:"tools/call",id:2},"fixture-session");
+ await running.done;
+ await h.close();
+ assert.equal(running.res.status,503);
+ assert.deepEqual(JSON.parse(running.res.body).error.data,{status:"TRANSPORT_CLOSING",effect:"unknown"});
+});

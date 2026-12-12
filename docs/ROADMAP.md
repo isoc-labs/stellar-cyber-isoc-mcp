@@ -12,6 +12,7 @@ Authority: the only execution order and exit conditions. Scope is PROJECT_CHARTE
 | C20 | 2026-12-12 | Let one OAuth connection hold several concurrent MCP sessions (bounded, default 8) on one browser binding instead of superseding the earlier session, so a client that opens a few sessions at once no longer gets "Session terminated". Evict only idle sessions at the bound; end the binding with the last session. Verify with ChatGPT GUI menu navigation on dev. |
 | C21 | 2026-12-12 | Repair direct sign-in recovery, connection-local page routing, browser read contention and compact projection. Correct final-chunk and point diagnostics, shared state cleanup, and capture retention and limits. Qualify on the Chromium fixture and then repeat the affected ChatGPT and Claude flows. |
 | C22 | 2026-12-12 | Verify SPA and link outcomes, distinguish document/rendering/app/task readiness, expose revealed controls and select options, and merge split grid rows. Confirm Chromium fixtures in the integration tree and recheck the merged ChatGPT and Claude findings. |
+| C23 | 2026-12-12 | Correlate MCP call phases, reuse eligible observations in four-step browser batches, compare raw Playwright and Reach on a local fixture, and verify typed MCP recovery after transport interruption. Recheck the performance and session targets in integration and real-client E2E. |
 
 ## O-12 — Direct Native RDP replacement (owner decision 2026-12-12)
 

@@ -5,6 +5,7 @@ import {chromium} from "playwright";
 import {createBrowserNavigation} from "./playwright_navigation.mjs";
 import {createEffectGate} from "./effect_gate.mjs";
 
+import {createSessionArtifacts} from "./session_artifacts.mjs";
 // Public-site E2E follow-up: a full observation is cut off on ordinary sites (NAVER, Hacker News, MDN), so a target
 // that can be named exactly must not depend on one. A target is looked up by role, exact accessible name, frame and an
 // optional named container; the whole scope is searched; exactly one match becomes a reference, anything else returns
@@ -246,4 +247,32 @@ test("a target lookup over many candidates stops at the observation budget and n
   if(found.data?.reason==="lookup_deadline")assert.equal(found.status,"TARGET_AMBIGUOUS");
   else assert.equal(found.status,"OK",JSON.stringify(found).slice(0,300));
  },{source:crowd,options:{snapshotBudgetMs:1000}});
+});
+
+test("one four-step batch observes, finds and acts, verifies, and captures",{timeout:30000},async()=>{
+ const verify=async()=>({authenticated:true});
+ const artifacts=createSessionArtifacts({origin:"http://127.0.0.1",verify});
+ try{
+   await withPage(async({page,ui})=>{
+     let snapshots=0;
+     const snapshot=page.ariaSnapshotJSON.bind(page);
+     page.ariaSnapshotJSON=(...args)=>{snapshots++;return snapshot(...args);};
+     const steps=[
+       {op:"observe",args:{view:"interactive"}},
+       {op:"act_target",args:{target:{role:"button",name:"Checkout"},kind:"click"}},
+       {op:"ready",args:{target:{surface:"page",path:"/"},witnesses:[{role:"heading",name:"Checked out"}],wait_ms:2000}},
+       {op:"capture",args:{kind:"viewport"}}
+     ];
+     const batch=await ui.batch({steps});
+     assert.equal(batch.data?.complete,true,JSON.stringify(batch).slice(0,500));
+     assert.equal(batch.data.results.length,4);
+     assert.equal(batch.data.results[1].dispatched,true);
+     assert.equal(batch.data.results[2].data.state,"READY");
+     assert.ok(batch.data.results[3].data.id);
+     for(const step of batch.data.results)assert.ok(Number.isInteger(step.phase_ms.browser_dispatch));
+     assert.equal(await page.evaluate(()=>window.checkouts),1);
+     assert.equal(snapshots,1,"the action resolves the observed target without another full tree walk");
+   },{source:`<h1>Locate</h1><button onclick="window.checkouts=1;document.querySelector('h1').textContent='Checked out'">Checkout</button>`,
+       options:{artifacts,captureAllowed:()=>true}});
+ }finally{artifacts.close();}
 });

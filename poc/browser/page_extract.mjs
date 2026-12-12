@@ -22,13 +22,13 @@ function pageOverview([skip,credentials]){
   return (copy.textContent??"").replace(/\s+/gu," ").trim().slice(0,160);
  };
  const all=[...document.querySelectorAll("*")];
- const count=selector=>all.filter(element=>element.matches(selector)&&visible(element)).length;
+ const count=selector=>Array.from(document.querySelectorAll(selector)).filter(visible).length;
  const scroll=[];
  let scrollCapped=false;
  for(const element of all){
-  if(element===document.documentElement||element===document.body)continue;
+  if(element===document.documentElement||element===document.body||element.scrollHeight<=element.clientHeight+4)continue;
   const style=getComputedStyle(element);
-  if(!/(auto|scroll)/u.test(style.overflowY)||element.scrollHeight<=element.clientHeight+4||!visible(element))continue;
+  if(!/(auto|scroll)/u.test(style.overflowY)||!visible(element))continue;
   if(element.closest(skip))continue;
   if(scroll.length>=20){scrollCapped=true;break;}
   scroll.push({tag:element.tagName.toLowerCase(),role:element.getAttribute("role")||undefined,
@@ -55,7 +55,8 @@ function pageOverview([skip,credentials]){
    forms:count("form"),
    credential_fields:document.querySelectorAll(credentials).length,
    dom_nodes:all.length,
-   busy_regions:all.filter(element=>element.matches('[aria-busy="true"]')&&!element.closest(skip)&&visible(element)).length
+   busy_regions:Array.from(document.querySelectorAll('[aria-busy="true"]'))
+    .filter(element=>!element.closest(skip)&&visible(element)).length
   },
   scroll:{top:Math.round(root.scrollTop),height:root.scrollHeight,viewport:root.clientHeight},
   scroll_containers:scroll,

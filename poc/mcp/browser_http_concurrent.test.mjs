@@ -26,7 +26,7 @@ async function harness(options={}){
   },
   ...options
  });
- const post=(body,sid,token="fixture")=>fetch(h.url,{method:"POST",headers:{"content-type":"application/json",accept:"application/json, text/event-stream",
+ const post=(body,sid,token="fixture",signal)=>fetch(h.url,{method:"POST",signal,headers:{"content-type":"application/json",accept:"application/json, text/event-stream",
   authorization:"Bearer "+token,...(sid?{"mcp-session-id":sid}:{})},body:JSON.stringify(body)});
  const open=async(token="fixture")=>{
   const response=await post(INIT,undefined,token);assert.equal(response.status,200);
@@ -247,5 +247,81 @@ test("C20 a session cannot join a connection while its revocation drains respons
   await revoking;
   assert.equal(h.cleanupStatus().active_transports,0);
   assert.equal(counts().disposed,1);
+ }finally{release();await h.close();}
+});
+
+test("C23 aborting a dispatched response leaves both sessions usable and never replays",{timeout:20000},async()=>{
+ const {h,post,open,fast,inTool,release,events,counts}=await harness();
+ try{
+   const one=await open(),two=await open();
+   const abort=new AbortController();
+   const slow={jsonrpc:"2.0",id:"slow-id",method:"tools/call",params:{name:"slow",arguments:{}}};
+   const pending=post(slow,one,"fixture",abort.signal);
+   const abandoned=assert.rejects(pending,{name:"AbortError"});
+   await inTool;
+   abort.abort();
+   await abandoned;
+   const duplicate=await post(slow,one);
+   assert.equal(duplicate.status,409);
+   const refusal=await duplicate.json();
+   // The original call is still running and may have acted, so the refusal never says nothing happened.
+   assert.deepEqual(refusal.error.data,{status:"REQUEST_ID_IN_USE",effect:"unknown"});
+   assert.match(refusal.error.message,/do not resend/);
+   assert.equal(refusal.id,null);
+   release();
+   assert.equal((await fast(one)).status,200);
+   // The abandoned call finished after its client left: the journal must not count it as delivered.
+   const timed=()=>events.filter(event=>event.kind==="mcp_call_timing"&&event.status!=="OK"||
+     event.kind==="mcp_call_timing"&&event.correlation_id===undefined);
+   for(const until=Date.now()+5000;!events.some(event=>event.status==="RESPONSE_UNDELIVERED")&&Date.now()<until;)
+     await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(events.filter(event=>event.kind==="mcp_call_timing"&&event.status==="RESPONSE_UNDELIVERED").length,1,JSON.stringify(timed()));
+   assert.equal((await fast(two)).status,200);
+   assert.deepEqual(counts(),{bindings:1,disposed:0});
+ }finally{release();await h.close();}
+});
+
+test("C23 tool correlation records match the wire metadata across parallel sessions",{timeout:20000},async()=>{
+ const {h,open,post,events}=await harness({createBinding:async()=>({
+   proof:{},dispose:async()=>{},browserControlAvailable:()=>true,
+   browserUi:{observe:async()=>({status:"OK",data:{view:"overview"}})}
+ })});
+ try{
+   const sessions=[await open(),await open()];
+   const records=await Promise.all(sessions.map((sid,index)=>post({
+     jsonrpc:"2.0",id:index===0?2:"private-request-id",method:"tools/call",
+     params:{name:"browser_observe",arguments:{view:"overview"}}
+   },sid).then(async response=>{
+     assert.equal(response.status,200);
+     return (await response.json()).result._meta;
+   })));
+   assert.notEqual(records[0].correlation_id,records[1].correlation_id);
+   const matched=records.map(record=>events.find(event=>event.correlation_id===record.correlation_id));
+   assert.notEqual(matched[0].session_hash,matched[1].session_hash);
+   assert.deepEqual(matched.map(event=>event.request_id_kind),["number","string"]);
+   for(const event of matched){
+     assert.equal(event.protocol_version,"2025-06-18");
+     assert.equal(event.tool,"browser_observe");
+     assert.equal(event.status,"OK");
+     assert.match(event.session_hash,/^[a-f0-9]{12}$/);
+     assert.ok(Number.isInteger(event.phase_ms.response_serialize));
+   }
+   for(const value of [...sessions,"private-request-id"])assert.ok(!JSON.stringify(matched).includes(value));
+ }finally{await h.close();}
+});
+
+test("C23 a revoked connection reports its running call as an authorization end with an unknown effect",{timeout:20000},async()=>{
+ const {h,post,open,inTool,release}=await harness();
+ try{
+   const one=await open();
+   const running=post({jsonrpc:"2.0",id:7,method:"tools/call",params:{name:"slow",arguments:{}}},one);
+   await inTool;
+   await h.revokeOwner("owner");
+   const res=await running;
+   assert.equal(res.status,401);
+   const body=await res.json();
+   assert.deepEqual(body.error.data,{status:"AUTH_REQUIRED",effect:"unknown"});
+   assert.equal(body.id,7);
+   assert.match(body.error.message,/authorize again/);
  }finally{release();await h.close();}
 });
