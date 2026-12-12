@@ -46,7 +46,7 @@ export function createOutcomeTracker(page,{staleRequestMs=15000,now=()=>Date.now
  // When a request the tracker counts last started or ended. An action that asks for request quiet is settled only
  // after quietMs without any, so a request an event handler or a debounce timer starts a moment after the dispatch is
  // still seen; the window is the tracker's own quiet period, not a second wait after it.
- let lastRequestAt=now(),lastRoute=null,lastActionAt=null;
+ let lastRequestAt=now(),lastRoute=null,lastActionAt=null,lastDownloadAt=-Infinity;
  const appPending=(since,address)=>{
   const origin=new URL(address).origin;
   // A request open longer than staleRequestMs (a long poll, an abandoned fetch) is background traffic, not data the
@@ -108,7 +108,9 @@ export function createOutcomeTracker(page,{staleRequestMs=15000,now=()=>Date.now
    if(owner===null||owner===frame)pending.delete(request);
   }
  };
+ const onDownload=()=>{lastDownloadAt=now();};
  page.on("request",onRequest);page.on("requestfinished",onDone);page.on("requestfailed",onFailed);page.on("framenavigated",onNavigated);
+ page.on("download",onDownload);
  const inFlight=()=>{
   const cutoff=now()-staleRequestMs;
   let count=0;
@@ -198,6 +200,10 @@ export function createOutcomeTracker(page,{staleRequestMs=15000,now=()=>Date.now
    // holding the action behind unrelated resources or a slow application fetch.
    if(matches(url)&&(!waitForReady||ready))break;
    if(!matches(url)&&url!==mark.url&&ready)break;
+   // A link answered with a file starts a download in place of a document: once that navigation has ended and the page
+   // kept its address, nothing will arrive and waiting only runs out the budget. The destination stays unverified; the
+   // file transfer reports what was received.
+   if(lastDownloadAt>=mark.startedAt&&url===mark.url&&!navigating.has(page.mainFrame?.()))break;
    const left=deadline-performance.now();
    if(left<=0)break;
    if(page.url()===url)await waitForChange(Math.min(50,left));
@@ -225,6 +231,7 @@ export function createOutcomeTracker(page,{staleRequestMs=15000,now=()=>Date.now
 
  function dispose(){
   page.off("request",onRequest);page.off("requestfinished",onDone);page.off("requestfailed",onFailed);page.off("framenavigated",onNavigated);
+  page.off("download",onDownload);
   pending.clear();
  }
  // What the page is doing right now, for a reader that wants to know whether what it just read can still change:

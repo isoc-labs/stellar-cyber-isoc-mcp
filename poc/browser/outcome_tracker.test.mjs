@@ -6,7 +6,7 @@ import {createOutcomeTracker} from "./outcome_tracker.mjs";
 
 const html=`<!doctype html><meta charset=utf-8><title>t</title><body>
 <button id=route>route</button><button id=hash>hash</button><button id=nav>nav</button><button id=dom>dom</button>
-<button id=slow>slow</button><button id=noop>noop</button><button id=sse>sse</button><button id=spa>spa</button><ul id=out></ul>
+<button id=slow>slow</button><button id=noop>noop</button><button id=sse>sse</button><button id=spa>spa</button><a id=file href="/file">file</a><ul id=out></ul>
 <script>
 const out=document.getElementById("out");
 document.getElementById("route").onclick=()=>history.pushState({},"","/app/next");
@@ -20,6 +20,7 @@ document.getElementById("sse").onclick=()=>{new EventSource("/events");};
 async function withPage(run){
  const server=createServer((request,response)=>{
   if(request.url==="/slow"){setTimeout(()=>{response.writeHead(200,{"content-type":"text/plain"});response.end("done");},700);return;}
+  if(request.url==="/file"){response.writeHead(200,{"content-type":"application/zip","content-disposition":'attachment; filename="f.zip"'});response.end(Buffer.from([0x50,0x4b,3,4]));return;}
   if(request.url==="/events"){response.writeHead(200,{"content-type":"text/event-stream"});response.write("data: 1\n\n");return;}
   response.writeHead(200,{"content-type":"text/html"});response.end(request.url==="/second"?"<!doctype html><title>second</title><p>second":html);
  });
@@ -238,4 +239,17 @@ test("requests that keep coming leave the result loading when the budget ends",a
   const facts=await tracker.settle(mark,{quietMs:400,maxMs:1200,requestQuiet:true});
   assert.equal(facts.loading,true,"the page was not quiet when the budget ended");
  }finally{clearInterval(timer);tracker.dispose();}
+});
+
+test("a link answered with a file ends the destination wait once the download starts",async()=>{
+ await withPage(async({page,origin,tracker})=>{
+  const mark=await tracker.begin();
+  const download=page.waitForEvent("download");
+  await page.click("#file",{noWaitAfter:true});
+  const settled=await tracker.settleDestination(mark,{maxMs:5000,dispatchMs:0,matches:url=>url===origin+"/file"});
+  await download;
+  assert.equal(settled.outcome,"outcome_unverified");
+  assert.equal(settled.facts.url_after,origin+"/app");
+  assert.ok(settled.facts.waited_ms<2500,JSON.stringify(settled.facts));
+ });
 });
